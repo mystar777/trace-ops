@@ -393,7 +393,15 @@ export function classifyNameHeuristic(
     raw.includes('swap') ||
     raw.includes('paraswap') ||
     raw.includes('cow') ||
-    raw.includes('balancer')
+    raw.includes('balancer') ||
+    raw.includes('settler') ||
+    raw.includes('odos') ||
+    raw.includes('kyber') ||
+    raw.includes('aerodrome') ||
+    raw.includes('velodrome') ||
+    raw.includes('camelot') ||
+    raw.includes('bebop') ||
+    raw.includes('aggregator')
   ) {
     return { category: 'dex', tags: ['DEX', 'SWAP'], riskScore: 40 };
   }
