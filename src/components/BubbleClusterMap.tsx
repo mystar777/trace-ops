@@ -65,7 +65,15 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
   const [focusedEntry, setFocusedEntry] = useState<{ incidentId: string; node: FlowNode } | null>(
     null
   );
-  const [pinnedCount, setPinnedCount] = useState<number>(0);
+  const [pinnedState, setPinnedState] = useState<{ incidentId: string; ids: string[] }>({
+    incidentId: data.id,
+    ids: [],
+  });
+  const activePinnedIds = useMemo(
+    () => (pinnedState.incidentId === data.id ? new Set(pinnedState.ids) : new Set<string>()),
+    [pinnedState, data.id]
+  );
+  const pinnedCount = activePinnedIds.size;
 
   const focusedBubble = focusedEntry?.incidentId === data.id ? focusedEntry.node : null;
   const setFocusedBubble = (nextNode: FlowNode | null) => {
@@ -146,7 +154,6 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         ? Math.max(0.56, Math.sqrt(14 / filteredGraph.nodes.length))
         : 1;
     const nextMap = new Map<string, SimNode>();
-    let pins = 0;
 
     filteredGraph.nodes.forEach((n, idx) => {
       const prev = simNodesRef.current.get(n.id);
@@ -162,7 +169,6 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         prev.r = r;
         prev.targetX = tx;
         prev.targetY = ty;
-        if (prev.pinned) pins += 1;
         nextMap.set(n.id, prev);
       } else {
         // If spawned via 2nd-hop expansion, place near its connected parent if parent exists!
@@ -193,7 +199,6 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     });
 
     simNodesRef.current = nextMap;
-    setPinnedCount(pins);
   }, [filteredGraph.nodes, data.id, data.nodes, data.edges, dims.w, dims.h]);
 
   const screenToWorld = (sx: number, sy: number) => {
@@ -582,12 +587,12 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     return () => cancelAnimationFrame(raf);
   }, [dims, filteredGraph, isSimulating, selectedNodeId, focusedBubble, hoveredNode]);
 
-  const countPinnedNodes = () => {
-    let c = 0;
+  const syncPinnedIds = () => {
+    const ids: string[] = [];
     for (const s of simNodesRef.current.values()) {
-      if (s.pinned) c += 1;
+      if (s.pinned) ids.push(s.node.id);
     }
-    setPinnedCount(c);
+    setPinnedState({ incidentId: data.id, ids });
   };
 
   const findBubbleAt = (sx: number, sy: number): SimNode | null => {
@@ -694,7 +699,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         sim.vx = 0;
         sim.vy = 0;
       }
-      countPinnedNodes();
+      syncPinnedIds();
     } else if (!st.moved && sx !== undefined && sy !== undefined) {
       const hit = findBubbleAt(sx, sy);
       if (hit) {
@@ -716,7 +721,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     const hit = findBubbleAt(e.clientX - rect.left, e.clientY - rect.top);
     if (hit && hit.pinned) {
       hit.pinned = false;
-      countPinnedNodes();
+      syncPinnedIds();
     }
   };
 
@@ -753,7 +758,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     for (const s of simNodesRef.current.values()) {
       s.pinned = false;
     }
-    setPinnedCount(0);
+    setPinnedState({ incidentId: data.id, ids: [] });
     camRef.current = { x: 0, y: 0, scale: 1 };
     forceCamRender((v) => v + 1);
   };
@@ -762,12 +767,12 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     const sim = simNodesRef.current.get(nodeId);
     if (sim) {
       sim.pinned = false;
-      countPinnedNodes();
+      syncPinnedIds();
     }
   };
 
   const isFocusedPinned = focusedBubble
-    ? Boolean(simNodesRef.current.get(focusedBubble.id)?.pinned)
+    ? activePinnedIds.has(focusedBubble.id)
     : false;
 
   return (
@@ -869,7 +874,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
             <span>TXS: {hoveredNode.node.txCount}</span>
           </div>
           <div className="tt-hint">
-            {simNodesRef.current.get(hoveredNode.node.id)?.pinned
+            {activePinnedIds.has(hoveredNode.node.id)
               ? '위치 고정됨 (더블클릭 시 고정 해제)'
               : '드래그 시 해당 위치에 고정 · 연관 노드 동반 이동'}
           </div>
