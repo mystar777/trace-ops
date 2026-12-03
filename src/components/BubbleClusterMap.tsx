@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { GitBranchPlus, Maximize2, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  GitBranchPlus,
+  Maximize2,
+  PinOff,
+  RotateCcw,
+  Search,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import { CATEGORY_META } from '../data/knownEntities';
 import { formatUSD, shortenAddr } from '../services/onchainTracer';
 import type { EntityCategory, FlowNode, IncidentTraceData } from '../types/forensics';
@@ -22,6 +30,9 @@ interface SimNode {
   r: number;
   targetX: number;
   targetY: number;
+  pinned: boolean;
+  anchorX: number;
+  anchorY: number;
 }
 
 const CLUSTER_CENTERS: Record<string, { rx: number; ry: number; title: string; color: string }> = {
@@ -48,8 +59,14 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
   const [dims, setDims] = useState({ w: 860, h: 590 });
   const [catFilter, setCatFilter] = useState<'all' | EntityCategory>('all');
   const [maxHop, setMaxHop] = useState<number>(4);
-  const [hoveredNode, setHoveredNode] = useState<{ node: FlowNode; sx: number; sy: number } | null>(null);
-  const [focusedEntry, setFocusedEntry] = useState<{ incidentId: string; node: FlowNode } | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<{ node: FlowNode; sx: number; sy: number } | null>(
+    null
+  );
+  const [focusedEntry, setFocusedEntry] = useState<{ incidentId: string; node: FlowNode } | null>(
+    null
+  );
+  const [pinnedCount, setPinnedCount] = useState<number>(0);
+
   const focusedBubble = focusedEntry?.incidentId === data.id ? focusedEntry.node : null;
   const setFocusedBubble = (nextNode: FlowNode | null) => {
     setFocusedEntry(nextNode ? { incidentId: data.id, node: nextNode } : null);
@@ -59,11 +76,16 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
   const camRef = useRef({ x: 0, y: 0, scale: 1 });
   const [, forceCamRender] = useState(0);
 
-  // Simulation nodes ref so physics stays smooth across renders
+  // Simulation nodes ref so physics & pinned positions persist smoothly across renders
   const simNodesRef = useRef<Map<string, SimNode>>(new Map());
+  const prevIncidentIdRef = useRef<string>(data.id);
+
   const dragStateRef = useRef<{
     mode: 'none' | 'node' | 'pan';
+    pointerId?: number;
     nodeId?: string;
+    grabOffsetX: number;
+    grabOffsetY: number;
     startX: number;
     startY: number;
     origCamX: number;
@@ -71,6 +93,8 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     moved: boolean;
   }>({
     mode: 'none',
+    grabOffsetX: 0,
+    grabOffsetY: 0,
     startX: 0,
     startY: 0,
     origCamX: 0,
@@ -98,7 +122,8 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     const visibleNodes = data.nodes.filter((n) => {
       if (n.hopDepth > maxHop) return false;
       if (catFilter === 'all') return true;
-      if (catFilter === 'attacker') return n.category === 'attacker' || n.category === 'exploit_contract';
+      if (catFilter === 'attacker')
+        return n.category === 'attacker' || n.category === 'exploit_contract';
       return n.category === catFilter;
     });
     const idSet = new Set(visibleNodes.map((n) => n.id));
@@ -108,12 +133,20 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
   // Synchronize physics nodes whenever filteredGraph or dims change
   useEffect(() => {
+    const incidentChanged = prevIncidentIdRef.current !== data.id;
+    if (incidentChanged) {
+      prevIncidentIdRef.current = data.id;
+      simNodesRef.current.clear();
+      camRef.current = { x: 0, y: 0, scale: 1 };
+    }
+
     const maxVol = Math.max(...data.nodes.map((n) => n.volumeUSD), 1);
     const countScale =
       filteredGraph.nodes.length > 15
         ? Math.max(0.56, Math.sqrt(14 / filteredGraph.nodes.length))
         : 1;
     const nextMap = new Map<string, SimNode>();
+    let pins = 0;
 
     filteredGraph.nodes.forEach((n, idx) => {
       const prev = simNodesRef.current.get(n.id);
@@ -121,7 +154,6 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
       const tx = clusterMeta.rx * dims.w;
       const ty = clusterMeta.ry * dims.h;
 
-      // Radius scaled with density compensation so 35+ live nodes stay crisp & non-crowded
       const norm = Math.pow(Math.max(n.volumeUSD, maxVol * 0.01) / maxVol, 0.28);
       const r = Math.max(15, Math.min(46, (16 + norm * 30) * countScale));
 
@@ -130,32 +162,40 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         prev.r = r;
         prev.targetX = tx;
         prev.targetY = ty;
+        if (prev.pinned) pins += 1;
         nextMap.set(n.id, prev);
       } else {
+        // If spawned via 2nd-hop expansion, place near its connected parent if parent exists!
+        const parentEdge = data.edges.find((e) => e.target === n.id);
+        const parentSim = parentEdge ? simNodesRef.current.get(parentEdge.source) : undefined;
+        const baseX = parentSim ? parentSim.x : tx;
+        const baseY = parentSim ? parentSim.y : ty;
+
         const angle = (idx * 2.39996) % (Math.PI * 2);
-        const jitter = 28 + (idx % 4) * 14;
+        const jitter = parentSim ? parentSim.r + r + 36 : 28 + (idx % 4) * 14;
+        const initX = baseX + Math.cos(angle) * jitter;
+        const initY = baseY + Math.sin(angle) * jitter;
+
         nextMap.set(n.id, {
           node: n,
-          x: tx + Math.cos(angle) * jitter,
-          y: ty + Math.sin(angle) * jitter,
+          x: initX,
+          y: initY,
           vx: 0,
           vy: 0,
           r,
           targetX: tx,
           targetY: ty,
+          pinned: false,
+          anchorX: initX,
+          anchorY: initY,
         });
       }
     });
 
     simNodesRef.current = nextMap;
-  }, [filteredGraph.nodes, data.nodes, dims.w, dims.h]);
+    setPinnedCount(pins);
+  }, [filteredGraph.nodes, data.id, data.nodes, data.edges, dims.w, dims.h]);
 
-  // Reset camera when incident changes
-  useEffect(() => {
-    camRef.current = { x: 0, y: 0, scale: 1 };
-  }, [data.id]);
-
-  // Screen <-> World coordinate helpers
   const screenToWorld = (sx: number, sy: number) => {
     const cam = camRef.current;
     return {
@@ -164,7 +204,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     };
   };
 
-  // Main 60fps Force Simulation + High-DPI Bubble Canvas Renderer
+  // Main 60fps Force Simulation + Sticky Anchor & Relational Tether Engine
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -176,49 +216,89 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
     const stepAndRender = (now: number) => {
       const dpr = window.devicePixelRatio || 1;
-      if (canvas.width !== Math.floor(dims.w * dpr) || canvas.height !== Math.floor(dims.h * dpr)) {
+      if (
+        canvas.width !== Math.floor(dims.w * dpr) ||
+        canvas.height !== Math.floor(dims.h * dpr)
+      ) {
         canvas.width = Math.floor(dims.w * dpr);
         canvas.height = Math.floor(dims.h * dpr);
       }
 
       const simArr = Array.from(simNodesRef.current.values());
       const elapsed = (now - t0) / 1000;
+      const activeDragId =
+        dragStateRef.current.mode === 'node' ? dragStateRef.current.nodeId : undefined;
 
-      // 1. Physics forces: Cluster attraction + Edge spring + Bubble collision repulsion
+      // Identify nodes directly or 2-hop connected to any user-positioned (dragged or pinned) node
+      const anchoredSet = new Set<string>();
       for (const s of simArr) {
-        if (dragStateRef.current.mode === 'node' && dragStateRef.current.nodeId === s.node.id) {
+        if (s.pinned || s.node.id === activeDragId) {
+          anchoredSet.add(s.node.id);
+        }
+      }
+      const neighborOfAnchored = new Set<string>();
+      if (anchoredSet.size > 0) {
+        for (const edge of filteredGraph.edges) {
+          if (anchoredSet.has(edge.source)) neighborOfAnchored.add(edge.target);
+          if (anchoredSet.has(edge.target)) neighborOfAnchored.add(edge.source);
+        }
+      }
+
+      const maxEdgeUSD = Math.max(...filteredGraph.edges.map((e) => e.amountUSD), 1);
+
+      // 1A. Anchor Force (Pinned nodes hold their user-placed spot; free nodes have gentle cluster gravity)
+      for (const s of simArr) {
+        if (s.node.id === activeDragId) {
           s.vx = 0;
           s.vy = 0;
           continue;
         }
-        // Pull gently toward cluster anchor
-        s.vx += (s.targetX - s.x) * 0.018;
-        s.vy += (s.targetY - s.y) * 0.018;
+        if (s.pinned) {
+          // Strong sticky anchor keeps the moved node right where the user placed it!
+          s.vx += (s.anchorX - s.x) * 0.24;
+          s.vy += (s.anchorY - s.y) * 0.24;
+        } else if (neighborOfAnchored.has(s.node.id)) {
+          // Connected neighbor of a moved node: almost zero pull back to old cluster so it follows its moved partner!
+          s.vx += (s.targetX - s.x) * 0.0005;
+          s.vy += (s.targetY - s.y) * 0.0005;
+        } else {
+          // Untouched cluster node: soft organizing gravity
+          s.vx += (s.targetX - s.x) * 0.0035;
+          s.vy += (s.targetY - s.y) * 0.0035;
+        }
       }
 
-      // Link spring tension
+      // 1B. Relational Edge Springs (Stronger bond for higher-volume related nodes!)
       for (const edge of filteredGraph.edges) {
         const a = simNodesRef.current.get(edge.source);
         const b = simNodesRef.current.get(edge.target);
         if (!a || !b) continue;
+
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.hypot(dx, dy) || 1;
-        const desired = a.r + b.r + 74;
-        const force = (dist - desired) * 0.0045;
+
+        const relRatio = Math.max(0.02, Math.min(1, edge.amountUSD / maxEdgeUSD));
+        const relWeight = Math.pow(relRatio, 0.35);
+
+        // Higher-volume relationships maintain a tighter, firmer elastic bond
+        const desired = a.r + b.r + (68 - relWeight * 24);
+        const stiffness = 0.022 + relWeight * 0.024;
+        const force = (dist - desired) * stiffness;
         const fx = (dx / dist) * force;
         const fy = (dy / dist) * force;
-        if (!(dragStateRef.current.mode === 'node' && dragStateRef.current.nodeId === a.node.id)) {
-          a.vx += fx;
-          a.vy += fy;
-        }
-        if (!(dragStateRef.current.mode === 'node' && dragStateRef.current.nodeId === b.node.id)) {
-          b.vx -= fx;
-          b.vy -= fy;
-        }
+
+        // Asymmetric compliance: dragged = 0, pinned = 0.05 (tiny micro-tension), unpinned = 1.0 (follows freely!)
+        const multA = a.node.id === activeDragId ? 0 : a.pinned ? 0.05 : 1.0;
+        const multB = b.node.id === activeDragId ? 0 : b.pinned ? 0.05 : 1.0;
+
+        a.vx += fx * multA;
+        a.vy += fy * multA;
+        b.vx -= fx * multB;
+        b.vy -= fy * multB;
       }
 
-      // Pairwise bubble repulsion & non-overlap
+      // 1C. Pairwise Bubble Collision Repulsion (prevents overlap while keeping relational layout)
       for (let i = 0; i < simArr.length; i++) {
         for (let j = i + 1; j < simArr.length; j++) {
           const a = simArr[i];
@@ -226,36 +306,52 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const dist = Math.hypot(dx, dy) || 0.5;
-          const minDist = a.r + b.r + 18;
+          const minDist = a.r + b.r + 16;
           if (dist < minDist) {
-            const push = ((minDist - dist) / dist) * 0.16;
+            const push = ((minDist - dist) / dist) * 0.18;
             const px = dx * push;
             const py = dy * push;
-            if (!(dragStateRef.current.mode === 'node' && dragStateRef.current.nodeId === a.node.id)) {
-              a.vx -= px;
-              a.vy -= py;
-            }
-            if (!(dragStateRef.current.mode === 'node' && dragStateRef.current.nodeId === b.node.id)) {
-              b.vx += px;
-              b.vy += py;
-            }
+            const multA = a.node.id === activeDragId ? 0 : a.pinned ? 0.08 : 1.0;
+            const multB = b.node.id === activeDragId ? 0 : b.pinned ? 0.08 : 1.0;
+            a.vx -= px * multA;
+            a.vy -= py * multA;
+            b.vx += px * multB;
+            b.vy += py * multB;
           }
         }
       }
 
-      // Integrate velocity with damping
+      // 1D. Integrate Velocity with Smooth Damping (no artificial viewport wall snapping!)
+      const worldMinX = -dims.w * 0.75;
+      const worldMaxX = dims.w * 1.75;
+      const worldMinY = -dims.h * 0.75;
+      const worldMaxY = dims.h * 1.75;
+
       for (const s of simArr) {
-        if (dragStateRef.current.mode === 'node' && dragStateRef.current.nodeId === s.node.id) continue;
-        s.vx *= 0.84;
-        s.vy *= 0.84;
+        if (s.node.id === activeDragId) continue;
+        s.vx *= 0.82;
+        s.vy *= 0.82;
+        // Clamp max step speed for silky-smooth organic motion
+        const spd = Math.hypot(s.vx, s.vy);
+        if (spd > 18) {
+          s.vx = (s.vx / spd) * 18;
+          s.vy = (s.vy / spd) * 18;
+        }
         s.x += s.vx;
         s.y += s.vy;
-        // Soft bounds with generous top toolbar & right margin clearance
-        s.x = Math.max(s.r + 24, Math.min(dims.w - s.r - 24, s.x));
-        s.y = Math.max(s.r + 76, Math.min(dims.h - s.r - 32, s.y));
+
+        if (!s.pinned && !neighborOfAnchored.has(s.node.id)) {
+          // Keep untouched auto-layout clusters neatly inside initial canvas padding
+          s.x = Math.max(s.r + 22, Math.min(dims.w - s.r - 22, s.x));
+          s.y = Math.max(s.r + 74, Math.min(dims.h - s.r - 30, s.y));
+        } else {
+          // Pinned & relationally dragged constellations can sit anywhere in generous world space!
+          s.x = Math.max(worldMinX, Math.min(worldMaxX, s.x));
+          s.y = Math.max(worldMinY, Math.min(worldMaxY, s.y));
+        }
       }
 
-      // 2. Render scene
+      // 2. Render Scene
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, dims.w, dims.h);
 
@@ -272,7 +368,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
       ctx.translate(cam.x, cam.y);
       ctx.scale(cam.scale, cam.scale);
 
-      // 2A. Draw Cluster Halos (Bubblemaps-style cluster rings!)
+      // 2A. Draw Dynamic Cluster Halos (follows members as they move!)
       const clusterGroups = new Map<string, SimNode[]>();
       for (const s of simArr) {
         const arr = clusterGroups.get(s.node.clusterId) ?? [];
@@ -290,30 +386,37 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
           const d = Math.hypot(m.x - avgX, m.y - avgY) + m.r + 18;
           if (d > maxR) maxR = d;
         }
+        // Only draw compact cluster ring if members haven't been intentionally pulled far apart
+        if (maxR < Math.max(dims.w, dims.h) * 0.48) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(avgX, avgY, maxR, 0, Math.PI * 2);
+          ctx.fillStyle = `${meta.color}09`;
+          ctx.fill();
+          ctx.setLineDash([4, 6]);
+          ctx.strokeStyle = `${meta.color}32`;
+          ctx.lineWidth = 1;
+          ctx.stroke();
 
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(avgX, avgY, maxR, 0, Math.PI * 2);
-        ctx.fillStyle = `${meta.color}0a`;
-        ctx.fill();
-        ctx.setLineDash([4, 6]);
-        ctx.strokeStyle = `${meta.color}38`;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        ctx.font = '600 9.5px "JetBrains Mono", monospace';
-        ctx.fillStyle = `${meta.color}aa`;
-        ctx.textAlign = 'center';
-        ctx.fillText(meta.title, avgX, avgY - maxR - 6);
-        ctx.restore();
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = `${meta.color}a8`;
+          ctx.textAlign = 'center';
+          ctx.fillText(meta.title, avgX, avgY - maxR - 6);
+          ctx.restore();
+        }
       }
 
       // 2B. Draw Curved Flow Edges + Volume-Proportional Animated Value Particles
-      const maxEdgeUSD = Math.max(...filteredGraph.edges.map((e) => e.amountUSD), 1);
       for (const edge of filteredGraph.edges) {
         const a = simNodesRef.current.get(edge.source);
         const b = simNodesRef.current.get(edge.target);
         if (!a || !b) continue;
+
+        const isHighlightedEdge =
+          activeDragId === a.node.id ||
+          activeDragId === b.node.id ||
+          focusedBubble?.id === a.node.id ||
+          focusedBubble?.id === b.node.id;
 
         const dx = b.x - a.x;
         const dy = b.y - a.y;
@@ -324,13 +427,13 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         const lineColor = edge.edgeType === 'flash_loop' ? '#f59e0b' : dstMeta.color;
         const ratio = Math.max(0.015, Math.min(1, edge.amountUSD / maxEdgeUSD));
         const weight = Math.pow(ratio, 0.42);
-        const width = 0.9 + weight * 3.1;
+        const width = (0.9 + weight * 3.1) * (isHighlightedEdge ? 1.25 : 1);
 
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.quadraticCurveTo(mx, my, b.x, b.y);
-        ctx.strokeStyle = `${lineColor}58`;
+        ctx.strokeStyle = isHighlightedEdge ? `${lineColor}a8` : `${lineColor}58`;
         ctx.lineWidth = width;
         ctx.stroke();
 
@@ -353,7 +456,6 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         ctx.fill();
         ctx.restore();
 
-        // Volume-scaled particles: bigger & faster for larger USD movements!
         if (edge.amountUSD > 0) {
           const pCount = Math.max(1, Math.round(1 + weight * 4));
           const baseSpeed = 0.13 + weight * 0.65;
@@ -395,8 +497,8 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         const isSelected =
           selectedNodeId === s.node.id || focusedBubble?.id === s.node.id;
         const isHovered = hoveredNode?.node.id === s.node.id;
+        const isBeingDragged = activeDragId === s.node.id;
 
-        // Live radar pulse for high-risk attacker / active nodes
         if (s.node.category === 'attacker' || s.node.status === 'active') {
           const pulsePhase = (elapsed * (isSimulating ? 1.4 : 0.7) + s.r * 0.1) % 1;
           const pulseR = s.r + pulsePhase * 18;
@@ -410,7 +512,6 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
           ctx.restore();
         }
 
-        // Translucent radial bubble body
         const grad = ctx.createRadialGradient(
           s.x - s.r * 0.28,
           s.y - s.r * 0.28,
@@ -429,20 +530,37 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         ctx.fillStyle = grad;
         ctx.fill();
 
-        ctx.lineWidth = isSelected || isHovered ? 2.6 : 1.5;
-        ctx.strokeStyle = isSelected ? '#ffffff' : meta.color;
+        ctx.lineWidth = isSelected || isHovered || isBeingDragged ? 2.6 : 1.5;
+        ctx.strokeStyle = isSelected || isBeingDragged ? '#ffffff' : meta.color;
         ctx.stroke();
 
-        // Risk inner arc indicator
+        // Subtle amber pin indicator dot at top-right rim when node is user-positioned (pinned)
+        if (s.pinned) {
+          const pinX = s.x + s.r * 0.68;
+          const pinY = s.y - s.r * 0.68;
+          ctx.beginPath();
+          ctx.arc(pinX, pinY, 4.2, 0, Math.PI * 2);
+          ctx.fillStyle = '#fb923c';
+          ctx.fill();
+          ctx.lineWidth = 1.3;
+          ctx.strokeStyle = '#090c12';
+          ctx.stroke();
+        }
+
         if (s.node.riskScore >= 80) {
           ctx.beginPath();
-          ctx.arc(s.x, s.y, s.r - 3.5, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * (s.node.riskScore / 100));
+          ctx.arc(
+            s.x,
+            s.y,
+            s.r - 3.5,
+            -Math.PI * 0.5,
+            -Math.PI * 0.5 + Math.PI * 2 * (s.node.riskScore / 100)
+          );
           ctx.strokeStyle = `${meta.color}88`;
           ctx.lineWidth = 1;
           ctx.stroke();
         }
 
-        // Bubble label & volume inside/under bubble
         ctx.fillStyle = '#f8fafc';
         ctx.textAlign = 'center';
         ctx.font = `600 ${s.r > 32 ? 10.5 : 9.5}px "JetBrains Mono", monospace`;
@@ -464,7 +582,14 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     return () => cancelAnimationFrame(raf);
   }, [dims, filteredGraph, isSimulating, selectedNodeId, focusedBubble, hoveredNode]);
 
-  // Pointer interaction handlers (Drag Bubble / Pan Canvas / Click Inspect / Hover Tooltip)
+  const countPinnedNodes = () => {
+    let c = 0;
+    for (const s of simNodesRef.current.values()) {
+      if (s.pinned) c += 1;
+    }
+    setPinnedCount(c);
+  };
+
   const findBubbleAt = (sx: number, sy: number): SimNode | null => {
     const { wx, wy } = screenToWorld(sx, sy);
     const arr = Array.from(simNodesRef.current.values());
@@ -478,6 +603,8 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // Only initiate drag/pan on primary button (button === 0)
+    if (e.button !== 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -485,9 +612,13 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
     e.currentTarget.setPointerCapture(e.pointerId);
     if (hit) {
+      const { wx, wy } = screenToWorld(sx, sy);
       dragStateRef.current = {
         mode: 'node',
+        pointerId: e.pointerId,
         nodeId: hit.node.id,
+        grabOffsetX: wx - hit.x,
+        grabOffsetY: wy - hit.y,
         startX: sx,
         startY: sy,
         origCamX: camRef.current.x,
@@ -497,6 +628,9 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     } else {
       dragStateRef.current = {
         mode: 'pan',
+        pointerId: e.pointerId,
+        grabOffsetX: 0,
+        grabOffsetY: 0,
         startX: sx,
         startY: sy,
         origCamX: camRef.current.x,
@@ -513,20 +647,31 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     const st = dragStateRef.current;
 
     if (st.mode === 'node' && st.nodeId) {
-      if (Math.hypot(sx - st.startX, sy - st.startY) > 4) st.moved = true;
-      const sim = simNodesRef.current.get(st.nodeId);
-      if (sim) {
-        const { wx, wy } = screenToWorld(sx, sy);
-        sim.x = wx;
-        sim.y = wy;
+      if (!st.moved && Math.hypot(sx - st.startX, sy - st.startY) > 4) {
+        st.moved = true;
+      }
+      if (st.moved) {
+        const sim = simNodesRef.current.get(st.nodeId);
+        if (sim) {
+          const { wx, wy } = screenToWorld(sx, sy);
+          const nextX = wx - st.grabOffsetX;
+          const nextY = wy - st.grabOffsetY;
+          sim.x = nextX;
+          sim.y = nextY;
+          sim.anchorX = nextX;
+          sim.anchorY = nextY;
+          sim.pinned = true;
+        }
       }
       return;
     }
 
     if (st.mode === 'pan') {
       if (Math.hypot(sx - st.startX, sy - st.startY) > 4) st.moved = true;
-      camRef.current.x = st.origCamX + (sx - st.startX);
-      camRef.current.y = st.origCamY + (sy - st.startY);
+      if (st.moved) {
+        camRef.current.x = st.origCamX + (sx - st.startX);
+        camRef.current.y = st.origCamY + (sy - st.startY);
+      }
       return;
     }
 
@@ -538,13 +683,19 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
+  const finalizeDrag = (sx?: number, sy?: number) => {
     const st = dragStateRef.current;
-
-    if (!st.moved) {
+    if (st.mode === 'node' && st.nodeId && st.moved) {
+      const sim = simNodesRef.current.get(st.nodeId);
+      if (sim) {
+        sim.pinned = true;
+        sim.anchorX = sim.x;
+        sim.anchorY = sim.y;
+        sim.vx = 0;
+        sim.vy = 0;
+      }
+      countPinnedNodes();
+    } else if (!st.moved && sx !== undefined && sy !== undefined) {
       const hit = findBubbleAt(sx, sy);
       if (hit) {
         setFocusedBubble(hit.node);
@@ -555,6 +706,20 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     dragStateRef.current.mode = 'none';
   };
 
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    finalizeDrag(e.clientX - rect.left, e.clientY - rect.top);
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const hit = findBubbleAt(e.clientX - rect.left, e.clientY - rect.top);
+    if (hit && hit.pinned) {
+      hit.pinned = false;
+      countPinnedNodes();
+    }
+  };
+
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
@@ -563,7 +728,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
     const cam = camRef.current;
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    const nextScale = Math.max(0.55, Math.min(2.4, cam.scale * factor));
+    const nextScale = Math.max(0.45, Math.min(2.6, cam.scale * factor));
     const ratio = nextScale / cam.scale;
 
     cam.x = sx - (sx - cam.x) * ratio;
@@ -576,7 +741,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     const cam = camRef.current;
     const cx = dims.w / 2;
     const cy = dims.h / 2;
-    const nextScale = Math.max(0.55, Math.min(2.4, cam.scale * factor));
+    const nextScale = Math.max(0.45, Math.min(2.6, cam.scale * factor));
     const ratio = nextScale / cam.scale;
     cam.x = cx - (cx - cam.x) * ratio;
     cam.y = cy - (cy - cam.y) * ratio;
@@ -584,10 +749,26 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
     forceCamRender((v) => v + 1);
   };
 
-  const resetCamera = () => {
+  const resetLayoutAndCamera = () => {
+    for (const s of simNodesRef.current.values()) {
+      s.pinned = false;
+    }
+    setPinnedCount(0);
     camRef.current = { x: 0, y: 0, scale: 1 };
     forceCamRender((v) => v + 1);
   };
+
+  const unpinSingleNode = (nodeId: string) => {
+    const sim = simNodesRef.current.get(nodeId);
+    if (sim) {
+      sim.pinned = false;
+      countPinnedNodes();
+    }
+  };
+
+  const isFocusedPinned = focusedBubble
+    ? Boolean(simNodesRef.current.get(focusedBubble.id)?.pinned)
+    : false;
 
   return (
     <div ref={wrapRef} className="bubble-stage">
@@ -618,7 +799,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
         <div className="bubble-depth-controls">
           <label htmlFor="hop-depth-range" className="hop-range-label">
-            HOP DEPTH ≤ <strong>{maxHop}</strong>
+            HOP ≤ <strong>{maxHop}</strong>
           </label>
           <input
             id="hop-depth-range"
@@ -637,7 +818,17 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
             <button type="button" onClick={() => adjustZoom(0.84)} aria-label="축소" title="축소">
               <ZoomOut size={14} />
             </button>
-            <button type="button" onClick={resetCamera} aria-label="화면 초기화" title="뷰 초기화">
+            <button
+              type="button"
+              onClick={resetLayoutAndCamera}
+              aria-label="배치 및 화면 초기화"
+              title={
+                pinnedCount > 0
+                  ? `고정된 노드(${pinnedCount}개) 해제 및 초기 군집 배치 복원`
+                  : '화면 뷰 초기화'
+              }
+              className={pinnedCount > 0 ? 'has-pins' : ''}
+            >
               <RotateCcw size={14} />
             </button>
           </div>
@@ -650,7 +841,9 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onLostPointerCapture={() => finalizeDrag()}
         onPointerLeave={() => setHoveredNode(null)}
+        onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
       />
 
@@ -660,7 +853,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
           className="bubble-tooltip"
           style={{
             left: Math.min(dims.w - 250, Math.max(12, hoveredNode.sx + 14)),
-            top: Math.min(dims.h - 120, Math.max(52, hoveredNode.sy - 16)),
+            top: Math.min(dims.h - 126, Math.max(52, hoveredNode.sy - 16)),
           }}
         >
           <div className="tt-header">
@@ -675,7 +868,11 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
             <span>VOL: {formatUSD(hoveredNode.node.volumeUSD)}</span>
             <span>TXS: {hoveredNode.node.txCount}</span>
           </div>
-          <div className="tt-hint">클릭하여 상세 포렌식 / 2차 추적 확장</div>
+          <div className="tt-hint">
+            {simNodesRef.current.get(hoveredNode.node.id)?.pinned
+              ? '위치 고정됨 (더블클릭 시 고정 해제)'
+              : '드래그 시 해당 위치에 고정 · 연관 노드 동반 이동'}
+          </div>
         </div>
       )}
 
@@ -689,8 +886,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
             />
             <div>
               <div className="bsd-name">
-                {focusedBubble.label}{' '}
-                <code>{shortenAddr(focusedBubble.address, 5)}</code>
+                {focusedBubble.label} <code>{shortenAddr(focusedBubble.address, 5)}</code>
               </div>
               <div className="bsd-meta">
                 {CATEGORY_META[focusedBubble.category].labelKo} · 거래량{' '}
@@ -701,6 +897,17 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
           </div>
 
           <div className="bsd-actions">
+            {isFocusedPinned && (
+              <button
+                type="button"
+                className="bsd-btn bsd-btn-secondary"
+                onClick={() => unpinSingleNode(focusedBubble.id)}
+                title="이 노드의 위치 고정을 해제합니다"
+              >
+                <PinOff size={13} />
+                <span>고정 해제</span>
+              </button>
+            )}
             <button
               type="button"
               className="bsd-btn bsd-btn-secondary"
@@ -732,7 +939,10 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
       <div className="bubble-corner-hint">
         <Maximize2 size={11} />
-        <span>드래그: 버블 물리 이동 / 휠: 줌 / 클릭: 2차 자금 흐름 확장</span>
+        <span>
+          드래그: 위치 고정 + 연관 노드 탄성 이동 · 더블클릭: 고정 해제
+          {pinnedCount > 0 ? ` (${pinnedCount}개 고정됨)` : ''}
+        </span>
       </div>
     </div>
   );

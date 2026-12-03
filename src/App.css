@@ -1189,6 +1189,8 @@ input:not(input[type='range']):user-invalid {
   height: 100%;
   cursor: grab;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .bubble-canvas:active {
   cursor: grabbing;
@@ -1264,9 +1266,10 @@ input:not(input[type='range']):user-invalid {
   border-radius: 2px;
   cursor: pointer;
 }
-.zoom-btn-group button:hover {
-  border-color: var(--accent-cyan);
-  color: var(--text-primary);
+.zoom-btn-group button:hover,
+.zoom-btn-group button.has-pins {
+  border-color: var(--accent-orange);
+  color: var(--accent-orange);
 }
 
 .bubble-tooltip {
