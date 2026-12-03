@@ -189,7 +189,29 @@ export const NodeInspectorDialog: React.FC<NodeInspectorDialogProps> = ({
                           <span className="muted-code">({edge.tokenAmount})</span>
                         </td>
                         <td>
-                          {edge.txHash.startsWith('0x') && edge.txHash.length > 24 ? (
+                          {/^0x[a-fA-F0-9]{64}$/.test(edge.txHash) ? (
+                            <span className="flex-row-gap">
+                              <button
+                                type="button"
+                                className="mini-icon-btn"
+                                onClick={() => {
+                                  onPivotTarget(edge.txHash);
+                                  onClose();
+                                }}
+                                title="이 트랜잭션 해시의 전체 연관 주소 추적"
+                              >
+                                Tx 추적
+                              </button>
+                              <a
+                                href={`${chainCfg.explorerUrl}/tx/${edge.txHash}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="tx-link"
+                              >
+                                {shortenAddr(edge.txHash, 4)} ↗
+                              </a>
+                            </span>
+                          ) : edge.txHash.startsWith('0x') && edge.txHash.length > 24 ? (
                             <a
                               href={`${chainCfg.explorerUrl}/tx/${edge.txHash}`}
                               target="_blank"

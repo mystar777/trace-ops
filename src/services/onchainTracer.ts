@@ -20,11 +20,16 @@ import type {
 
 const TRUSTED_SYMBOLS: Record<string, number> = {
   USDC: 1,
+  'USDC.E': 1,
+  USDBC: 1,
   USDT: 1,
+  'USD₮0': 1,
   DAI: 1,
   FRAX: 1,
   LUSD: 1,
   USDE: 1,
+  BUSD: 1,
+  FDUSD: 1,
   WETH: 2450,
   ETH: 2450,
   STETH: 2445,
@@ -32,19 +37,147 @@ const TRUSTED_SYMBOLS: Record<string, number> = {
   METH: 2590,
   CMETH: 2590,
   RETH: 2710,
+  CBETH: 2620,
+  EETH: 2450,
+  WEETH: 2580,
   WBTC: 89500,
   CBBTC: 89500,
+  TBTC: 89500,
   BNB: 610,
   WBNB: 610,
   ARB: 0.85,
   OP: 1.65,
   POL: 0.42,
   MATIC: 0.42,
+  WMATIC: 0.42,
   AVAX: 28,
   WAVAX: 28,
   SOL: 168,
+  WSOL: 168,
   CRV: 0.48,
+  UNI: 9.2,
+  LINK: 14.5,
+  AAVE: 165,
 };
+
+const KNOWN_SELECTORS: Record<string, string> = {
+  '0xa9059cbb': 'transfer',
+  '0x23b872dd': 'transferFrom',
+  '0x095ea7b3': 'approve',
+  '0xd505accf': 'permit',
+  '0x3593564c': 'execute(UniversalRouter)',
+  '0x5ae401dc': 'multicall',
+  '0xac9650d8': 'multicall',
+  '0x38ed1739': 'swapExactTokensForTokens',
+  '0x7ff36ab5': 'swapExactETHForTokens',
+  '0x18cbafe5': 'swapExactTokensForETH',
+  '0x04e45aaf': 'exactInputSingle',
+  '0xb858183f': 'exactInput',
+  '0x12aa3caf': 'swap(1inch)',
+  '0xab9c4b5d': 'flashLoan',
+  '0x5cffe9de': 'flashLoan',
+  '0x42b0b77c': 'flashLoanSimple',
+  '0x6a761202': 'execTransaction(Safe)',
+  '0x3659cfe6': 'upgradeTo',
+  '0x4f1ef286': 'upgradeToAndCall',
+  '0xf2fde38b': 'transferOwnership',
+  '0xb214faa5': 'deposit(Mixer)',
+  '0x21a0adb6': 'withdraw(Mixer)',
+  '0xd0e30db0': 'deposit(Wrap)',
+  '0x2e1a7d4d': 'withdraw(Unwrap)',
+  '0x00f714ce': 'liquidate',
+};
+
+const TRANSFER_TOPIC0 =
+  '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+const CHAIN_ALIASES: Record<string, ChainId> = {
+  eth: 'ethereum',
+  ethereum: 'ethereum',
+  mainnet: 'ethereum',
+  arb: 'arbitrum',
+  arbitrum: 'arbitrum',
+  base: 'base',
+  op: 'optimism',
+  optimism: 'optimism',
+  bsc: 'bsc',
+  bnb: 'bsc',
+  poly: 'polygon',
+  polygon: 'polygon',
+  matic: 'polygon',
+  avax: 'avalanche',
+  avalanche: 'avalanche',
+  sol: 'solana',
+  solana: 'solana',
+};
+
+export type TargetInputKind =
+  | 'evm_tx'
+  | 'evm_address'
+  | 'solana_tx'
+  | 'solana_address'
+  | 'unknown';
+
+export function classifyInputKind(raw: string): TargetInputKind {
+  const s = raw.trim();
+  if (/^0x[a-fA-F0-9]{64}$/.test(s)) return 'evm_tx';
+  if (/^0x[a-fA-F0-9]{40}$/.test(s)) return 'evm_address';
+  if (/^[1-9A-HJ-NP-Za-km-z]{64,95}$/.test(s)) return 'solana_tx';
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,48}$/.test(s)) return 'solana_address';
+  return 'unknown';
+}
+
+export function parseLocationRoute(
+  pathname: string,
+  search: string
+): { target: string | null; chain: ChainId | null; explicitChain: boolean } {
+  const params = new URLSearchParams(search);
+  const queryChainRaw = (params.get('chain') || params.get('network') || '').toLowerCase();
+  let chain: ChainId | null = CHAIN_ALIASES[queryChainRaw] ?? null;
+  let explicitChain = Boolean(chain);
+
+  const queryTarget =
+    params.get('q') || params.get('target') || params.get('tx') || params.get('address');
+
+  const segments = pathname
+    .split('/')
+    .map((seg) => decodeURIComponent(seg.trim()))
+    .filter(Boolean);
+
+  let pathTarget: string | null = null;
+
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (lower === 'tx' || lower === 'address' || lower === 'wallet' || lower === 'trace') {
+      continue;
+    }
+    if (!chain && CHAIN_ALIASES[lower]) {
+      chain = CHAIN_ALIASES[lower];
+      explicitChain = true;
+      continue;
+    }
+    if (classifyInputKind(seg) !== 'unknown') {
+      pathTarget = seg;
+      break;
+    }
+  }
+
+  const finalTarget = (pathTarget || queryTarget || '').trim() || null;
+  if (finalTarget) {
+    const kind = classifyInputKind(finalTarget);
+    if ((kind === 'solana_tx' || kind === 'solana_address') && !explicitChain) {
+      chain = 'solana';
+    }
+  }
+
+  return { target: finalTarget, chain, explicitChain };
+}
+
+export function buildSharePath(chain: ChainId, target: string): string {
+  const clean = target.trim();
+  if (!clean) return '/';
+  return `/${clean}?chain=${chain}`;
+}
 
 export function shortenAddr(addr: string, chars = 4): string {
   if (!addr) return '';
@@ -65,6 +198,20 @@ function nowTimeStr(): string {
   return d.toTimeString().slice(0, 8);
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 5500
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const id = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    window.clearTimeout(id);
+  }
+}
+
 interface NormalizedTransfer {
   txHash: string;
   from: string;
@@ -77,6 +224,7 @@ interface NormalizedTransfer {
   method: string;
   timestamp: string;
   isInternal?: boolean;
+  opType?: CallTraceStep['op'];
 }
 
 function resolveEntity(
@@ -89,8 +237,8 @@ function resolveEntity(
   if (lower === targetAddress.toLowerCase()) {
     const knownTarget = KNOWN_ENTITIES[lower];
     return {
-      label: knownTarget?.label ?? `Target Wallet (${shortenAddr(address)})`,
-      sublabel: knownTarget?.sublabel ?? (apiName || 'Primary Traced Subject'),
+      label: knownTarget?.label ?? (apiName || `Primary Subject (${shortenAddr(address)})`),
+      sublabel: knownTarget?.sublabel ?? (apiName ? 'Traced Contract / Subject' : 'Primary Traced Subject'),
       category: knownTarget?.category ?? 'attacker',
       riskScore: knownTarget?.riskScore ?? 92,
       tags: knownTarget?.tags ?? ['PRIMARY_TARGET', 'LIVE_TRACED'],
@@ -113,7 +261,7 @@ function resolveEntity(
 
   return {
     label: apiName || shortenAddr(address, 5),
-    sublabel: apiName ? 'Labeled Contract / EOA' : 'Counterparty EOA / Hop',
+    sublabel: apiName ? 'Labeled Contract / EOA' : 'Related Counterparty / Hop',
     category: 'peel_wallet',
     riskScore: 68,
     tags: apiName ? ['CONTRACT'] : ['EOA_HOP'],
@@ -123,16 +271,16 @@ function resolveEntity(
 function edgeTypeFromCategory(cat: EntityCategory, method: string): EdgeType {
   const m = method.toLowerCase();
   if (m.includes('flash')) return 'flash_loop';
-  if (cat === 'mixer' || m.includes('deposit') && m.includes('tornado')) return 'mix';
+  if (cat === 'mixer' || (m.includes('deposit') && m.includes('mixer'))) return 'mix';
   if (cat === 'bridge' || m.includes('bridge') || m.includes('relay')) return 'bridge';
-  if (cat === 'dex' || m.includes('swap') || m.includes('exchange')) return 'swap';
+  if (cat === 'dex' || m.includes('swap') || m.includes('exchange') || m.includes('exactinput')) return 'swap';
   if (cat === 'cex') return 'cex_deposit';
   if (cat === 'victim') return 'drain';
   return 'peel';
 }
 
-function clusterIdFromCategory(cat: EntityCategory, isInboundToTarget: boolean): string {
-  if (isInboundToTarget && (cat === 'victim' || cat === 'peel_wallet' || cat === 'unknown')) {
+function clusterIdFromCategory(cat: EntityCategory, isOriginRole: boolean): string {
+  if (isOriginRole && (cat === 'victim' || cat === 'peel_wallet' || cat === 'unknown')) {
     return 'origin';
   }
   switch (cat) {
@@ -155,9 +303,146 @@ function clusterIdFromCategory(cat: EntityCategory, isInboundToTarget: boolean):
   }
 }
 
+const EVM_CHAINS: ChainId[] = [
+  'ethereum',
+  'arbitrum',
+  'base',
+  'optimism',
+  'bsc',
+  'polygon',
+  'avalanche',
+];
+
+async function probeEvmTxOnChain(chain: ChainId, txHash: string): Promise<ChainId | null> {
+  const cfg = CHAINS[chain];
+  const rpc = cfg.archiveRpcHttp || cfg.rpcHttp;
+  try {
+    const res = await fetchWithTimeout(
+      rpc,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'eth_getTransactionByHash',
+          params: [txHash],
+        }),
+      },
+      4000
+    );
+    const json = await res.json();
+    if (json?.result && json.result.hash) return chain;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function probeEvmAddressActivity(
+  chain: ChainId,
+  address: string
+): Promise<{ chain: ChainId; score: number }> {
+  const cfg = CHAINS[chain];
+  try {
+    const [nonceRes, balRes, codeRes] = await Promise.all([
+      fetchWithTimeout(
+        cfg.rpcHttp,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_getTransactionCount',
+            params: [address, 'latest'],
+          }),
+        },
+        3500
+      ).then((r) => r.json()),
+      fetchWithTimeout(
+        cfg.rpcHttp,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'eth_getBalance',
+            params: [address, 'latest'],
+          }),
+        },
+        3500
+      ).then((r) => r.json()),
+      fetchWithTimeout(
+        cfg.rpcHttp,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'eth_getCode',
+            params: [address, 'latest'],
+          }),
+        },
+        3500
+      ).then((r) => r.json()),
+    ]);
+
+    const nonce = parseInt(nonceRes?.result || '0x0', 16) || 0;
+    const bal = parseInt(balRes?.result || '0x0', 16) / 1e18 || 0;
+    const hasCode = Boolean(codeRes?.result && codeRes.result !== '0x' && codeRes.result !== '0x0');
+    const score = nonce * 2 + (hasCode ? 50 : 0) + (bal > 0 ? 15 : 0);
+    return { chain, score };
+  } catch {
+    return { chain, score: 0 };
+  }
+}
+
+async function autoResolveChain(
+  preferredChain: ChainId,
+  cleanedInput: string,
+  kind: TargetInputKind,
+  autoDetectChain?: boolean
+): Promise<ChainId> {
+  if (kind === 'solana_tx' || kind === 'solana_address') {
+    return 'solana';
+  }
+
+  if (kind === 'evm_tx') {
+    const baseChain = preferredChain === 'solana' ? 'ethereum' : preferredChain;
+    if (!autoDetectChain) {
+      const hitPreferred = await probeEvmTxOnChain(baseChain, cleanedInput);
+      if (hitPreferred) return hitPreferred;
+    }
+    // Probe all EVM chains in parallel to find the exact chain containing this transaction hash!
+    const ordered = [baseChain, ...EVM_CHAINS.filter((c) => c !== baseChain)];
+    const results = await Promise.all(ordered.map((c) => probeEvmTxOnChain(c, cleanedInput)));
+    const found = results.find((r): r is ChainId => r !== null);
+    return found ?? baseChain;
+  }
+
+  if (kind === 'evm_address') {
+    const baseChain = preferredChain === 'solana' ? 'ethereum' : preferredChain;
+    if (!autoDetectChain) return baseChain;
+
+    const scores = await Promise.all(EVM_CHAINS.map((c) => probeEvmAddressActivity(c, cleanedInput)));
+    const ethEntry = scores.find((s) => s.chain === 'ethereum');
+    if (ethEntry && ethEntry.score > 0) return 'ethereum';
+    scores.sort((a, b) => b.score - a.score);
+    return scores[0] && scores[0].score > 0 ? scores[0].chain : baseChain;
+  }
+
+  return preferredChain;
+}
+
 function synthesizeForensicReport(params: {
   chain: ChainId;
   targetAddress: string;
+  queriedTxHash?: string;
+  interactedContract?: string | null;
+  primaryMethod?: string;
   isContract: boolean;
   creatorAddress?: string | null;
   transfers: NormalizedTransfer[];
@@ -168,6 +453,9 @@ function synthesizeForensicReport(params: {
   const {
     chain,
     targetAddress,
+    queriedTxHash,
+    interactedContract,
+    primaryMethod,
     isContract,
     creatorAddress,
     transfers,
@@ -176,13 +464,17 @@ function synthesizeForensicReport(params: {
     totalOutboundUSD,
   } = params;
 
-  const methods = transfers.map((t) => t.method.toLowerCase());
+  const methods = [
+    ...(primaryMethod ? [primaryMethod.toLowerCase()] : []),
+    ...transfers.map((t) => t.method.toLowerCase()),
+  ];
   const hasFlashLoan = methods.some((m) => m.includes('flash'));
-  const hasDelegateOrUpgrade = methods.some(
-    (m) => m.includes('delegate') || m.includes('upgrade') || m.includes('exectransaction')
-  );
+  const hasDelegateOrUpgrade =
+    methods.some(
+      (m) => m.includes('delegate') || m.includes('upgrade') || m.includes('exectransaction')
+    ) || transfers.some((t) => t.opType === 'DELEGATECALL');
   const hasApprovalSweep = methods.some(
-    (m) => m.includes('transferfrom') || m.includes('permit') || m.includes('sweep')
+    (m) => m.includes('transferfrom') || m.includes('permit') || m.includes('sweep') || m.includes('approve')
   );
   const hasSwap =
     nodes.some((n) => n.category === 'dex') ||
@@ -190,27 +482,38 @@ function synthesizeForensicReport(params: {
   const hasMixer = nodes.some((n) => n.category === 'mixer');
   const hasBridge = nodes.some((n) => n.category === 'bridge');
   const hasCex = nodes.some((n) => n.category === 'cex');
-  const outboundPeelCount = nodes.filter(
-    (n) => n.hopDepth >= 2 && (n.category === 'peel_wallet' || n.category === 'unknown')
-  ).length;
+  const relatedCount = nodes.length;
 
-  let attackTitle = '비정상 고빈도 자산 추출 및 다단계 필체인(Peel-Chain) 분산 이동';
-  let attackCategory = 'Automated Asset Drain + Multi-Hop Peel Dispersion';
-  let cweOrSwc = 'On-Chain Behavioral Anomaly · High-Velocity Outflow';
+  const isTxMode = Boolean(queriedTxHash);
+
+  let attackTitle = isTxMode
+    ? `트랜잭션(${shortenAddr(queriedTxHash!, 5)}) 연관 다자간 자금 이동 및 후속 경로 분석`
+    : '비정상 고빈도 자산 추출 및 다단계 필체인(Peel-Chain) 분산 이동';
+  let attackCategory = isTxMode
+    ? `Transaction Call-Graph + ${relatedCount} Related Addresses Forensics`
+    : 'Automated Asset Drain + Multi-Hop Peel Dispersion';
+  let cweOrSwc = isTxMode
+    ? `Method: ${primaryMethod || 'Contract Execution'} · Multi-Address Trace`
+    : 'On-Chain Behavioral Anomaly · High-Velocity Outflow';
+
+  const volumeScale = Math.max(totalInboundUSD, totalOutboundUSD);
   let severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' =
-    totalOutboundUSD > 1_000_000 || hasMixer ? 'CRITICAL' : totalOutboundUSD > 50_000 ? 'HIGH' : 'MEDIUM';
-  let confidence = 84;
-  let vulnerableCodeTitle = 'Detected On-Chain Execution Pattern';
-  let vulnerableCode = `// 온체인 트랜잭션 시그니처 분석 결과 재구성된 자산 추출 패턴
-interface IDrainedTarget {
-    function transfer(address to, uint256 value) external returns (bool);
-    function transferFrom(address from, address to, uint256 value) external returns (bool);
-}
+    volumeScale > 1_000_000 || hasMixer || hasFlashLoan || hasDelegateOrUpgrade
+      ? 'CRITICAL'
+      : volumeScale > 25_000
+        ? 'HIGH'
+        : 'MEDIUM';
+  let confidence = isTxMode ? 90 : 84;
 
-// 대상 지갑(${shortenAddr(targetAddress)})이 수집한 자산을 다수의 경유지로 신속 분산
-function executeDispersion(address[] calldata hopWallets, uint256[] calldata amounts) external {
-    for (uint256 i = 0; i < hopWallets.length; i++) {
-        payable(hopWallets[i]).call{value: amounts[i]}("");
+  let vulnerableCodeTitle = isTxMode
+    ? 'Reconstructed Transaction Execution Flow'
+    : 'Detected On-Chain Execution Pattern';
+  let vulnerableCode = `// 온체인 트랜잭션(${queriedTxHash ? shortenAddr(queriedTxHash, 6) : shortenAddr(targetAddress)}) 실행 및 자산 라우팅 재구성
+// 발신(Initiator): ${shortenAddr(targetAddress, 6)}${interactedContract ? ` -> 호출 대상: ${shortenAddr(interactedContract, 6)}` : ''}
+function executeObservedFlow(address[] calldata endpoints, uint256[] calldata amounts) external {
+    // 총 ${relatedCount}개 연관 엔티티 간 ${transfers.length}건의 내부/토큰 전송 발생
+    for (uint256 i = 0; i < endpoints.length; i++) {
+        IERC20OrNative.transfer(endpoints[i], amounts[i]);
     }
 }`;
   let patchedCodeTitle = 'Recommended Guardrail: Rate-Limit + Allowlist Circuit Breaker';
@@ -230,9 +533,9 @@ modifier checkWithdrawalCap(uint256 amount) {
     attackCategory = 'Atomic Flash Loan + DeFi Pool Manipulation';
     cweOrSwc = 'SWC-114 / Price Oracle & Liquidity Invariant Skew';
     severity = 'CRITICAL';
-    confidence = 94;
+    confidence = 95;
     vulnerableCodeTitle = 'Detected Flash Loan Callback Execution Pattern';
-    vulnerableCode = `// 단일 블록 내 무담보 대량 차입 후 스왑/차입 불균형 유발 패턴 감지
+    vulnerableCode = `// 단일 트랜잭션 내 무담보 대량 차입 후 스왑/차입 불균형 유발 패턴 감지
 function executeOperation(
     address[] calldata assets,
     uint256[] calldata amounts,
@@ -240,24 +543,20 @@ function executeOperation(
     address initiator,
     bytes calldata /*params*/
 ) external returns (bool) {
-    // 1. 스팟 풀 가격 또는 담보 비율 일시 왜곡
     targetPool.swapOrManipulate(amounts[0]);
-    // 2. 왜곡된 상태에서 초과 담보 인출
     targetVault.borrowMax();
-    // 3. 플래시론 원금+수수료 상환 후 차익을 공격자 EOA로 전송
     return true;
 }`;
   } else if (hasDelegateOrUpgrade) {
-    attackTitle = '프록시 업그레이드 / 멀티시그 DELEGATECALL 권한 탈취 패턴';
+    attackTitle = '프록시 업그레이드 / 멀티시그 DELEGATECALL 권한 변경 패턴';
     attackCategory = 'Privileged Execution / Proxy Implementation Hijack';
     cweOrSwc = 'SWC-112 (Delegatecall / Access Control Compromise)';
     severity = 'CRITICAL';
     confidence = 95;
   } else if (hasApprovalSweep) {
-    attackTitle = 'ERC-20 무한 승인(Allowance) 악용 또는 피싱 서명 드레이너 패턴';
-    attackCategory = 'ERC-20 Approval / Permit2 Signature Drain';
-    cweOrSwc = 'Unbounded Token Allowance / EIP-712 Phishing Drain';
-    severity = 'HIGH';
+    attackTitle = 'ERC-20 승인(Allowance) 기반 transferFrom 수집 또는 스윕 패턴';
+    attackCategory = 'ERC-20 Approval / Permit2 Signature Transfer';
+    cweOrSwc = 'Token Allowance Execution / Sweep';
     confidence = 91;
   }
 
@@ -274,63 +573,64 @@ function executeOperation(
     .slice(0, 4)
     .map(([symbol, v]) => ({
       symbol,
-      amount: `${v.rawAmt.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${symbol}`,
+      amount: `${v.rawAmt.toLocaleString(undefined, { maximumFractionDigits: 3 })} ${symbol}`,
       usdValue: v.usd,
       pct: Number(((v.usd / totalTracked) * 100).toFixed(1)),
     }));
 
-  const callTrace: CallTraceStep[] = transfers.slice(0, 6).map((t, idx) => ({
+  const callTrace: CallTraceStep[] = transfers.slice(0, 8).map((t, idx) => ({
     id: `live-ct-${idx}`,
     depth: t.isInternal ? 1 : 0,
-    op: t.method.toLowerCase().includes('delegate')
-      ? 'DELEGATECALL'
-      : t.method.toLowerCase().includes('flash')
-        ? 'FLASHLOAN'
-        : 'CALL',
+    op:
+      t.opType ??
+      (t.method.toLowerCase().includes('delegate')
+        ? 'DELEGATECALL'
+        : t.method.toLowerCase().includes('flash')
+          ? 'FLASHLOAN'
+          : 'CALL'),
     from: shortenAddr(t.from, 5),
     to: shortenAddr(t.to, 5),
-    signature: `${t.method || 'transfer'}(${t.amountToken.toFixed(3)} ${t.symbol})`,
+    signature: `${t.method || 'transfer'}(${t.amountToken.toFixed(4)} ${t.symbol})`,
     value: formatUSD(t.amountUSD),
-    detailKo:
-      t.from.toLowerCase() === targetAddress.toLowerCase()
-        ? `대상 지갑에서 ${t.toName || shortenAddr(t.to)} 방향으로 ${t.symbol} 유출 트랜잭션 발생`
-        : `${t.fromName || shortenAddr(t.from)}로부터 대상 지갑으로 ${t.symbol} 유입 감지`,
-    isVulnerabilityTrigger: idx === 0,
+    detailKo: `${t.fromName || shortenAddr(t.from)} → ${t.toName || shortenAddr(t.to)} (${t.symbol} 이동)`,
+    isVulnerabilityTrigger: idx === 0 || t.opType === 'DELEGATECALL',
   }));
 
   const killChain: KillChainStage[] = [
     {
       id: 'lk-1',
-      label: isContract ? 'contract deployment' : 'initial wallet activation',
-      detailKo: isContract
-        ? `컨트랙트 배포자: ${creatorAddress ? shortenAddr(creatorAddress) : '식별됨'}`
-        : `${CHAINS[chain].name} 온체인 활성 지갑 확인`,
+      label: isTxMode ? 'tx receipt & logs decoded' : isContract ? 'contract deployment' : 'wallet activation',
+      detailKo: isTxMode
+        ? `트랜잭션 ${shortenAddr(queriedTxHash!, 4)} 내부 연관 주소 ${relatedCount}개 추출`
+        : isContract
+          ? `컨트랙트 배포자: ${creatorAddress ? shortenAddr(creatorAddress) : '식별됨'}`
+          : `${CHAINS[chain].name} 온체인 활성 지갑 확인`,
       status: 'done',
     },
     {
       id: 'lk-2',
-      label: 'inbound asset concentration',
-      detailKo: `유입 규모 약 ${formatUSD(totalInboundUSD)} 온체인 집계`,
-      status: totalInboundUSD > 0 ? 'done' : 'active',
+      label: 'multi-address value transfer',
+      detailKo: `추적 볼륨 약 ${formatUSD(volumeScale)} (${transfers.length}건 전송)`,
+      status: transfers.length > 0 ? 'done' : 'active',
     },
     {
       id: 'lk-3',
-      label: hasSwap ? 'DEX swap conversion' : 'multi-hop peel dispersion',
+      label: hasSwap ? 'DEX liquidity interaction' : 'counterparty dispersion',
       detailKo: hasSwap
-        ? 'DEX 라우터를 통한 토큰 -> 네이티브 코인 환전 포착'
-        : `${outboundPeelCount}개 연결 지갑으로 필체인 분산 이동`,
-      status: totalOutboundUSD > 0 ? 'done' : 'pending',
+        ? 'DEX 유동성 풀 스왑 및 경로 전환 포착'
+        : `${Math.max(1, relatedCount - 1)}개 연관 카운터파티 노드로 연결됨`,
+      status: totalOutboundUSD > 0 || transfers.length > 0 ? 'done' : 'pending',
     },
     {
       id: 'lk-4',
-      label: hasMixer || hasBridge ? 'mixer / cross-chain escape' : 'endpoint monitoring',
+      label: hasMixer || hasBridge ? 'mixer / cross-chain escape' : 'live cluster watch',
       detailKo: hasMixer
         ? '프라이버시 믹서 입금 흔적 탐지 (고위험)'
         : hasBridge
           ? '크로스체인 브릿지 이탈 경로 포착'
           : hasCex
-            ? '중앙화 거래소(CEX) 입금 지갑 도달'
-            : '실시간 블록 스트림에서 후속 이동 감시 중',
+            ? '중앙화 거래소(CEX) 입금 엔드포인트 도달'
+            : '연관 주소 클러스터 실시간 블록 감시 중',
       status: hasMixer || hasBridge || hasCex ? 'active' : 'pending',
     },
   ];
@@ -342,51 +642,61 @@ function executeOperation(
     severity,
     confidence,
     advisorQuickAdvice: [
-      `> ${CHAINS[chain].shortName} 온체인 실데이터 ${transfers.length}건 분석 완료`,
-      isContract ? '> 대상 주소는 스마트 컨트랙트 코드 보유' : '> 대상 주소는 외부 소유 계정(EOA) 허브',
+      isTxMode
+        ? `> Tx ${shortenAddr(queriedTxHash!, 4)} 연관 주소 ${relatedCount}개 추출 완료`
+        : `> ${CHAINS[chain].shortName} 온체인 실데이터 ${transfers.length}건 분석 완료`,
+      primaryMethod
+        ? `> 호출 메서드: ${primaryMethod}`
+        : isContract
+          ? '> 대상 주소는 스마트 컨트랙트 코드 보유'
+          : '> 대상 주소는 외부 소유 계정(EOA) 허브',
       hasMixer
         ? '> 프라이버시 믹서(Tornado 등) 세탁 경로 경고!'
         : hasBridge
           ? '> 크로스체인 브릿지 자산 이탈 경로 감지!'
-          : `> 총 유출입 볼륨 ${formatUSD(Math.max(totalInboundUSD, totalOutboundUSD))} 추적`,
-      hasSwap ? '> DEX 스왑을 통한 동결 회피 환전 포착' : '> 실시간 RPC 블록 감시(Live Watch) 가동 가능',
+          : `> 총 이동 볼륨 ${formatUSD(volumeScale)} 정밀 추적`,
+      '> 버블 클릭 시 하위 지갑 2차 온체인 추적 확장 가능',
     ],
-    summaryKo: `${CHAINS[chain].name} 네트워크의 대상 지갑(${shortenAddr(targetAddress, 6)})에서 실제 온체인 트랜잭션 및 토큰 전송 이력을 수집하여 재구성한 포렌식 결과입니다. 총 유입 약 ${formatUSD(totalInboundUSD)}, 총 유출 약 ${formatUSD(totalOutboundUSD)} 규모의 자금 이동이 확인되었으며, ${hasSwap ? '탈취/수집 자산을 DEX에서 스왑한 뒤 ' : ''}${hasBridge ? '크로스체인 브릿지로 타 체인 이탈을 시도하는 ' : ''}${hasMixer ? '프라이버시 믹서로 자금 추적을 교란하는 ' : '다수의 경유 지갑(Peel Chain)으로 분산하는 '}전형적인 온체인 자금 이동 토폴로지를 보입니다.`,
+    summaryKo: isTxMode
+      ? `${CHAINS[chain].name} 네트워크의 트랜잭션(${shortenAddr(queriedTxHash!, 8)}) 영수증·이벤트 로그·내부 호출을 전수 해독하여 총 ${relatedCount}개의 연관 주소(발신자 ${shortenAddr(targetAddress, 5)}${interactedContract ? `, 호출 대상 컨트랙트 ${shortenAddr(interactedContract, 5)}` : ''} 및 토큰 송수신 엔드포인트)와 후속 자금 흐름을 재구성했습니다. 총 ${transfers.length}건(${formatUSD(volumeScale)})의 온체인 가치 이동이 그래프에 매핑되었습니다.`
+      : `${CHAINS[chain].name} 네트워크의 대상 지갑(${shortenAddr(targetAddress, 6)})에서 실제 온체인 트랜잭션 및 토큰 전송 이력을 수집하여 재구성한 포렌식 결과입니다. 총 유입 약 ${formatUSD(totalInboundUSD)}, 총 유출 약 ${formatUSD(totalOutboundUSD)} 규모의 자금 이동과 ${relatedCount}개의 연관 엔드포인트가 식별되었습니다.`,
     mechanismStepsKo: [
       {
         step: 1,
-        title: '온체인 엔티티 유형 및 바이트코드 프로파일링',
-        description: isContract
-          ? `대상 주소는 실행 바이트코드가 배포된 컨트랙트로 확인되며, 내부 호출(Internal Call)을 통해 자산을 라우팅합니다.`
-          : `대상 주소는 EOA(외부 소유 지갑)로, 자동화된 스크립트 또는 서명 키를 통해 다건의 전송을 직접 트리거했습니다.`,
-        txOrSelector: isContract ? 'eth_getCode != 0x' : 'EOA Signer Hub',
+        title: isTxMode ? '트랜잭션 서명자 및 타겟 컨트랙트 식별' : '온체인 엔티티 유형 및 바이트코드 프로파일링',
+        description: isTxMode
+          ? `서명자(${shortenAddr(targetAddress, 6)})가 ${interactedContract ? shortenAddr(interactedContract, 6) : '온체인 엔드포인트'}에 ${primaryMethod || '트랜잭션'}을 실행하며 자금 흐름이 개시되었습니다.`
+          : isContract
+            ? `대상 주소는 실행 바이트코드가 배포된 컨트랙트로 확인되며 내부 호출을 통해 자산을 라우팅합니다.`
+            : `대상 주소는 EOA(외부 소유 지갑)로 다건의 전송을 직접 트리거했습니다.`,
+        txOrSelector: primaryMethod || (isContract ? 'Contract Bytecode' : 'EOA Signer'),
       },
       {
         step: 2,
-        title: '핵심 자산 유입 및 집중 단계 (Inbound Drain / Funding)',
-        description: `상위 송신처로부터 총 ${formatUSD(totalInboundUSD)} 상당의 네이티브 코인 및 주요 토큰이 집중 유입되었습니다.`,
-        txOrSelector: transfers[0]?.method || 'transfer / internal call',
+        title: '내부 이벤트 로그(ERC-20 / Native) 다자간 이동 추출',
+        description: `트랜잭션 및 연관 계정에서 총 ${transfers.length}건의 토큰/네이티브 자산 이동(${formatUSD(volumeScale)})을 디코딩하여 송신처·경유지·수신처 노드를 연결했습니다.`,
+        txOrSelector: `${transfers.length} Decoded Transfers`,
       },
       {
         step: 3,
-        title: '분산 라우팅·DEX 환전·브릿지 세탁 경로',
-        description: `총 ${nodes.length - 1}개의 주요 카운터파티 노드로 자금이 분기되었으며, ${hasSwap ? 'DEX 유동성 풀 스왑, ' : ''}${hasBridge ? '크로스체인 브릿지, ' : ''}${hasMixer ? '프라이버시 믹서, ' : ''}경유 지갑 클러스터가 식별되었습니다.`,
-        txOrSelector: `${transfers.length} On-Chain Transfers`,
+        title: '연관 주소 후속 분산 및 종착지 클러스터링',
+        description: `식별된 ${relatedCount}개의 연관 주소를 역할별(Origin, Attacker/Initiator, DEX, Bridge, Mixer, CEX, Peel)로 분류했으며, 임의 버블을 클릭해 하위 자금 이동을 재귀 추적할 수 있습니다.`,
+        txOrSelector: `${relatedCount} Clustered Nodes`,
       },
     ],
     rootCauseKo: hasFlashLoan
-      ? '단일 트랜잭션 내 플래시론 유동성을 결합한 상태 왜곡 시그니처가 탐지되었습니다. 풀 잔고 기반 오라클 참조 및 재진입/건전성 불변성 검증 여부를 점검해야 합니다.'
-      : hasApprovalSweep
-        ? '외부 계정으로부터 `transferFrom` 또는 일괄 스윕 형태의 자산 수집 시그니처가 포착되었습니다. 과도한 ERC-20 Allowance 또는 서명 피싱 노출이 주요 원인입니다.'
-        : '비정상적인 단시간 대량 유출입 비대칭성(Inflow/Outflow Burst)과 다단계 지갑 쪼개기(Peel-Chain) 패턴이 관찰됩니다. 특정 하위 노드를 클릭해 2차 온체인 추적을 확장하면 최종 CEX 입금처를 특정할 수 있습니다.',
+      ? '단일 트랜잭션 내 플래시론 유동성을 결합한 상태 왜곡 시그니처가 탐지되었습니다.'
+      : hasDelegateOrUpgrade
+        ? '프록시 슬롯 변경 또는 멀티시그 DELEGATECALL 권한 호출이 포함되어 있습니다.'
+        : '트랜잭션 로그 및 입출금 그래프에서 추출된 다자간 자금 이동 경로입니다. 버블맵이나 흐름도에서 개별 주소를 클릭해 메인 타겟 피벗 또는 2차 추적을 이어갈 수 있습니다.',
     vulnerableCodeTitle,
     vulnerableCode,
     patchedCodeTitle,
     patchedCode,
     remediationKo: [
-      '식별된 CEX 입금 엔드포인트 및 브릿지 릴레이어에 트랜잭션 해시와 타임스탬프 증적을 즉시 공유하여 AML 동결(Freeze) 요청',
-      '버블맵에서 거래량이 큰 Peel 경유 지갑(청록색 버블)을 클릭해 [+ 2차 지갑 추적 확장]으로 최종 출금 종착지까지 재귀 추적 수행',
-      '관련 프로토콜에 추가 승인된 ERC-20 Allowance가 남아있는지 점검하고 즉시 Revoke 실행',
+      '버블맵에서 주요 수신 지갑 버블을 클릭한 뒤 [+ 2차 하위 지갑 추적 확장] 또는 [메인 타겟으로 재추적]으로 최종 CEX 입금처까지 추적',
+      '식별된 CEX 입금 지갑 및 브릿지 엔드포인트에 트랜잭션 해시 증적을 전달해 AML 동결 요청',
+      '공유 가능한 직링크 URL(https://trace.mystar777.xyz/<TX_OR_ADDRESS>)을 통해 분석 화면 즉시 공유',
     ],
     callTrace,
     killChain,
@@ -397,30 +707,510 @@ function executeOperation(
   };
 }
 
-async function fetchBlockscoutAddressTrace(
-  chain: ChainId,
-  rawInput: string
-): Promise<IncidentTraceData> {
-  const cfg = CHAINS[chain];
-  const base = cfg.blockscoutApi!;
-  let targetAddress = rawInput.trim();
-  let resolvedExploitTx: string | undefined;
-
-  // If user entered a 66-char Tx Hash (0x + 64 hex), resolve the transaction first!
-  if (/^0x[a-fA-F0-9]{64}$/.test(targetAddress)) {
-    resolvedExploitTx = targetAddress;
-    const txRes = await fetch(`${base}/transactions/${targetAddress}`);
-    if (txRes.ok) {
-      const txJson = await txRes.json();
-      targetAddress = txJson.from?.hash || txJson.to?.hash || targetAddress;
+/**
+ * Decodes ERC-20 symbol() and decimals() via eth_call for unknown token contracts in raw RPC receipts
+ */
+async function fetchErc20MetadataViaRpc(
+  rpcUrl: string,
+  tokenAddress: string
+): Promise<{ symbol: string; decimals: number }> {
+  const knownEnt = KNOWN_ENTITIES[tokenAddress.toLowerCase()];
+  if (knownEnt) {
+    const symMatch = knownEnt.label.match(/\b(USDC|USDT|DAI|WETH|WBTC|ARB|OP|BNB|WAVAX)\b/i);
+    if (symMatch) {
+      const s = symMatch[1].toUpperCase();
+      return { symbol: s, decimals: s === 'USDC' || s === 'USDT' ? 6 : s === 'WBTC' ? 8 : 18 };
     }
   }
 
+  try {
+    const [decRes, symRes] = await Promise.all([
+      fetchWithTimeout(
+        rpcUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_call',
+            params: [{ to: tokenAddress, data: '0x313ce567' }, 'latest'],
+          }),
+        },
+        3000
+      ).then((r) => r.json()),
+      fetchWithTimeout(
+        rpcUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'eth_call',
+            params: [{ to: tokenAddress, data: '0x95d89b41' }, 'latest'],
+          }),
+        },
+        3000
+      ).then((r) => r.json()),
+    ]);
+
+    const decimals =
+      decRes?.result && decRes.result !== '0x'
+        ? Math.min(36, Math.max(0, parseInt(decRes.result, 16)))
+        : 18;
+
+    let symbol = 'TOKEN';
+    const hex: string = symRes?.result || '';
+    if (hex && hex.length >= 66) {
+      const rawHex = hex.slice(2);
+      // Dynamic ABI string (offset at first 32 bytes, length at second 32 bytes) or bytes32
+      let strHex = rawHex;
+      if (rawHex.length >= 128) {
+        const len = parseInt(rawHex.slice(64, 128), 16) * 2;
+        if (len > 0 && len <= 64) {
+          strHex = rawHex.slice(128, 128 + len);
+        }
+      }
+      let decoded = '';
+      for (let i = 0; i < strHex.length; i += 2) {
+        const code = parseInt(strHex.slice(i, i + 2), 16);
+        if (code >= 32 && code <= 126) decoded += String.fromCharCode(code);
+      }
+      if (decoded.trim()) symbol = decoded.trim().slice(0, 12).toUpperCase();
+    }
+    return { symbol, decimals };
+  } catch {
+    return { symbol: 'ERC20', decimals: 18 };
+  }
+}
+
+/**
+ * Full Multi-Address EVM Transaction Hash Tracer (Blockscout v2 + Universal Archive RPC Log Decoder + Follow-up Hops)
+ */
+async function fetchEvmTransactionTrace(
+  chain: ChainId,
+  txHash: string,
+  etherscanApiKey?: string
+): Promise<IncidentTraceData> {
+  const cfg = CHAINS[chain];
+  const transfers: NormalizedTransfer[] = [];
+  let initiator = '';
+  let interactedContract: string | null = null;
+  let primaryMethod = 'call';
+  let txTimestamp = nowTimeStr();
+
+  // 1. Rich Blockscout v2 Transaction Endpoint (Ethereum & Optimism)
+  if (cfg.blockscoutApi) {
+    const base = cfg.blockscoutApi;
+    const [txRes, tokRes, intRes] = await Promise.all([
+      fetchWithTimeout(`${base}/transactions/${txHash}`, undefined, 6500),
+      fetchWithTimeout(`${base}/transactions/${txHash}/token-transfers`, undefined, 6500),
+      fetchWithTimeout(`${base}/transactions/${txHash}/internal-transactions`, undefined, 6500),
+    ]);
+
+    if (txRes.ok) {
+      const txJson = await txRes.json();
+      const tokJson = tokRes.ok ? await tokRes.json() : { items: txJson.token_transfers || [] };
+      const intJson = intRes.ok ? await intRes.json() : { items: [] };
+
+      initiator = txJson.from?.hash || '';
+      interactedContract = txJson.to?.hash || txJson.created_contract?.hash || null;
+      primaryMethod =
+        txJson.decoded_input?.method_call?.split('(')[0] ||
+        txJson.method ||
+        (Number(txJson.value || '0') > 0 ? 'transferETH' : 'contractCall');
+      txTimestamp = txJson.timestamp
+        ? new Date(txJson.timestamp).toTimeString().slice(0, 8)
+        : nowTimeStr();
+
+      const nativePrice = Number(txJson.exchange_rate) || cfg.defaultNativePriceUSD;
+      const topVal = Number(txJson.value || '0') / 1e18;
+      if (initiator && interactedContract && topVal > 0) {
+        transfers.push({
+          txHash,
+          from: initiator,
+          fromName: txJson.from?.name || txJson.from?.ens_domain_name,
+          to: interactedContract,
+          toName: txJson.to?.name || txJson.created_contract?.name,
+          amountToken: topVal,
+          symbol: cfg.nativeSymbol,
+          amountUSD: topVal * nativePrice,
+          method: primaryMethod,
+          timestamp: txTimestamp,
+        });
+      }
+
+      for (const itx of intJson.items ?? []) {
+        const val = Number(itx.value || '0') / 1e18;
+        if (!itx.from?.hash || !itx.to?.hash) continue;
+        const callType = String(itx.type || 'call').toLowerCase();
+        if (val <= 0 && !callType.includes('delegate') && !callType.includes('create')) continue;
+        transfers.push({
+          txHash,
+          from: itx.from.hash,
+          fromName: itx.from.name,
+          to: itx.to.hash,
+          toName: itx.to.name,
+          amountToken: val,
+          symbol: cfg.nativeSymbol,
+          amountUSD: val * nativePrice,
+          method: callType,
+          timestamp: txTimestamp,
+          isInternal: true,
+          opType: callType.includes('delegate')
+            ? 'DELEGATECALL'
+            : callType.includes('create')
+              ? 'CREATE2'
+              : 'CALL',
+        });
+      }
+
+      const rawTokItems = tokJson.items ?? txJson.token_transfers ?? [];
+      for (const tok of rawTokItems) {
+        if (!tok.from?.hash || !tok.to?.hash) continue;
+        const sym = String(tok.token?.symbol || 'ERC20').toUpperCase();
+        const decimals = Number(tok.total?.decimals ?? tok.token?.decimals ?? 18);
+        const rawVal = Number(tok.total?.value || '0') / Math.pow(10, decimals);
+        if (!Number.isFinite(rawVal) || rawVal <= 0) continue;
+
+        const apiRate = tok.token?.exchange_rate ? Number(tok.token.exchange_rate) : null;
+        const rate = (apiRate && apiRate > 0 ? apiRate : TRUSTED_SYMBOLS[sym]) ?? 1;
+        transfers.push({
+          txHash,
+          from: tok.from.hash,
+          fromName: tok.from.name,
+          to: tok.to.hash,
+          toName: tok.to.name,
+          amountToken: rawVal,
+          symbol: sym,
+          amountUSD: rawVal * rate,
+          method: primaryMethod,
+          timestamp: txTimestamp,
+        });
+      }
+    }
+  }
+
+  // 2. Universal Archive JSON-RPC Fallback (Arbitrum, Base, BSC, Polygon, Avalanche, or if Blockscout missed)
+  if (!initiator) {
+    const rpc = cfg.archiveRpcHttp || cfg.rpcHttp;
+    const [txRes, rcptRes] = await Promise.all([
+      fetchWithTimeout(
+        rpc,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_getTransactionByHash',
+            params: [txHash],
+          }),
+        },
+        6500
+      ).then((r) => r.json()),
+      fetchWithTimeout(
+        rpc,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'eth_getTransactionReceipt',
+            params: [txHash],
+          }),
+        },
+        6500
+      ).then((r) => r.json()),
+    ]);
+
+    const txObj = txRes?.result;
+    const rcptObj = rcptRes?.result;
+    if (!txObj) {
+      throw new Error(
+        `선택된 체인(${cfg.name})에서 해당 트랜잭션 해시(${shortenAddr(txHash, 6)})를 찾을 수 없습니다.`
+      );
+    }
+
+    initiator = txObj.from;
+    interactedContract = txObj.to || rcptObj?.contractAddress || null;
+    const selector =
+      typeof txObj.input === 'string' && txObj.input.length >= 10
+        ? txObj.input.slice(0, 10).toLowerCase()
+        : '0x';
+    primaryMethod =
+      KNOWN_SELECTORS[selector] || (selector !== '0x' ? selector : 'transfer');
+
+    const valNative = parseInt(txObj.value || '0x0', 16) / 1e18;
+    if (initiator && interactedContract && valNative > 0) {
+      transfers.push({
+        txHash,
+        from: initiator,
+        to: interactedContract,
+        amountToken: valNative,
+        symbol: cfg.nativeSymbol,
+        amountUSD: valNative * cfg.defaultNativePriceUSD,
+        method: primaryMethod,
+        timestamp: txTimestamp,
+      });
+    }
+
+    // Decode ERC-20 Transfer(address,address,uint256) logs from receipt!
+    const rawLogs: Array<{ address: string; topics: string[]; data: string }> = Array.isArray(
+      rcptObj?.logs
+    )
+      ? rcptObj.logs
+      : [];
+    const transferLogs = rawLogs.filter(
+      (l) =>
+        Array.isArray(l.topics) &&
+        l.topics.length >= 3 &&
+        l.topics[0]?.toLowerCase() === TRANSFER_TOPIC0
+    );
+
+    const uniqueTokenContracts = Array.from(
+      new Set(transferLogs.map((l) => l.address.toLowerCase()))
+    ).slice(0, 8);
+    const tokenMetaEntries = await Promise.all(
+      uniqueTokenContracts.map(async (addr) => [
+        addr,
+        await fetchErc20MetadataViaRpc(rpc, addr),
+      ] as const)
+    );
+    const tokenMetaMap = new Map(tokenMetaEntries);
+
+    for (const log of transferLogs.slice(0, 36)) {
+      const fromAddr = `0x${log.topics[1].slice(-40)}`;
+      const toAddr = `0x${log.topics[2].slice(-40)}`;
+      const meta = tokenMetaMap.get(log.address.toLowerCase()) ?? {
+        symbol: 'ERC20',
+        decimals: 18,
+      };
+      const rawBig = log.data && log.data !== '0x' ? Number(BigInt(log.data)) : 0;
+      const amt = rawBig / Math.pow(10, meta.decimals);
+      if (!Number.isFinite(amt) || amt <= 0) continue;
+      const unitPrice = TRUSTED_SYMBOLS[meta.symbol] ?? 1;
+      transfers.push({
+        txHash,
+        from: fromAddr,
+        to: toAddr,
+        amountToken: amt,
+        symbol: meta.symbol,
+        amountUSD: amt * unitPrice,
+        method: primaryMethod,
+        timestamp: txTimestamp,
+      });
+    }
+  }
+
+  // If pure contract call with 0 token/ETH transfers, still link initiator -> interactedContract so both addresses appear!
+  if (transfers.length === 0 && initiator && interactedContract) {
+    transfers.push({
+      txHash,
+      from: initiator,
+      to: interactedContract,
+      amountToken: 0,
+      symbol: cfg.nativeSymbol,
+      amountUSD: 1,
+      method: primaryMethod,
+      timestamp: txTimestamp,
+    });
+  }
+
+  // 3. Bonus Follow-up Downstream Hops from Initiator (so Tx trace also shows where funds went next!)
+  if (initiator && (cfg.blockscoutApi || etherscanApiKey)) {
+    try {
+      if (cfg.blockscoutApi) {
+        const [followTxs, followToks] = await Promise.all([
+          fetchWithTimeout(`${cfg.blockscoutApi}/addresses/${initiator}/transactions`, undefined, 4000).then(
+            (r) => (r.ok ? r.json() : { items: [] })
+          ),
+          fetchWithTimeout(`${cfg.blockscoutApi}/addresses/${initiator}/token-transfers`, undefined, 4000).then(
+            (r) => (r.ok ? r.json() : { items: [] })
+          ),
+        ]);
+        let addedFollow = 0;
+        for (const ftx of followTxs.items ?? []) {
+          if (addedFollow >= 8) break;
+          if (ftx.hash?.toLowerCase() === txHash.toLowerCase()) continue;
+          if (ftx.from?.hash?.toLowerCase() !== initiator.toLowerCase() || !ftx.to?.hash) continue;
+          const v = Number(ftx.value || '0') / 1e18;
+          if (v <= 0.001) continue;
+          addedFollow += 1;
+          transfers.push({
+            txHash: ftx.hash,
+            from: ftx.from.hash,
+            fromName: ftx.from.name,
+            to: ftx.to.hash,
+            toName: ftx.to.name,
+            amountToken: v,
+            symbol: cfg.nativeSymbol,
+            amountUSD: v * cfg.defaultNativePriceUSD,
+            method: ftx.method || 'followUpTransfer',
+            timestamp: ftx.timestamp ? new Date(ftx.timestamp).toTimeString().slice(0, 8) : nowTimeStr(),
+          });
+        }
+        for (const ftok of followToks.items ?? []) {
+          if (addedFollow >= 12) break;
+          const h = ftok.transaction_hash || ftok.tx_hash || '';
+          if (h.toLowerCase() === txHash.toLowerCase()) continue;
+          if (ftok.from?.hash?.toLowerCase() !== initiator.toLowerCase() || !ftok.to?.hash) continue;
+          const sym = String(ftok.token?.symbol || '').toUpperCase();
+          const rate =
+            (ftok.token?.exchange_rate ? Number(ftok.token.exchange_rate) : null) ||
+            TRUSTED_SYMBOLS[sym];
+          if (!rate) continue;
+          const dec = Number(ftok.total?.decimals ?? ftok.token?.decimals ?? 18);
+          const v = Number(ftok.total?.value || '0') / Math.pow(10, dec);
+          if (v * rate < 10) continue;
+          addedFollow += 1;
+          transfers.push({
+            txHash: h,
+            from: ftok.from.hash,
+            fromName: ftok.from.name,
+            to: ftok.to.hash,
+            toName: ftok.to.name,
+            amountToken: v,
+            symbol: sym,
+            amountUSD: v * rate,
+            method: ftok.method || 'followUpToken',
+            timestamp: nowTimeStr(),
+          });
+        }
+      }
+    } catch {
+      // Non-fatal: transaction receipt graph itself is already complete
+    }
+  }
+
+  return buildIncidentFromTransfers({
+    chain,
+    targetAddress: initiator,
+    queriedTxHash: txHash,
+    exploitTxHash: txHash,
+    interactedContract,
+    primaryMethod,
+    isContract: false,
+    targetBalanceUSD: 0,
+    transfers,
+    dataSourceLabel: `LIVE ${cfg.shortName} TX RECEIPT & MULTI-ADDRESS GRAPH`,
+  });
+}
+
+async function fetchSolanaTransactionTrace(signature: string): Promise<IncidentTraceData> {
+  const cfg = CHAINS.solana;
+  const res = await fetchWithTimeout(
+    cfg.rpcHttp,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getTransaction',
+        params: [signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 0 }],
+      }),
+    },
+    7000
+  );
+  const json = await res.json();
+  const tx = json?.result;
+  if (!tx) {
+    throw new Error(`Solana 메인넷에서 해당 트랜잭션 시그니처(${shortenAddr(signature, 6)})를 찾을 수 없습니다.`);
+  }
+
+  const ts = tx.blockTime ? new Date(tx.blockTime * 1000).toTimeString().slice(0, 8) : nowTimeStr();
+  const acctKeys: string[] = (tx.transaction?.message?.accountKeys ?? []).map(
+    (k: string | { pubkey: string }) => (typeof k === 'string' ? k : k.pubkey)
+  );
+  const initiator = acctKeys[0] || signature;
+  const interactedProgram = acctKeys[acctKeys.length - 1] || null;
+  const transfers: NormalizedTransfer[] = [];
+
+  const allIx = [
+    ...(tx.transaction?.message?.instructions ?? []),
+    ...((tx.meta?.innerInstructions ?? []).flatMap(
+      (inner: { instructions?: unknown[] }) => inner.instructions ?? []
+    )),
+  ];
+
+  for (const ix of allIx) {
+    const pType = ix?.parsed?.type;
+    if (pType === 'transfer' || pType === 'transferChecked' || pType === 'transferCheckedWithFee') {
+      const info = ix.parsed.info;
+      const src = info.source || info.authority;
+      const dst = info.destination;
+      const lamports = Number(info.lamports || 0);
+      const tokenAmt = info.tokenAmount ? Number(info.tokenAmount.uiAmount || 0) : lamports / 1e9;
+      const sym = info.tokenAmount ? 'SPL' : 'SOL';
+      const usd = sym === 'SOL' ? tokenAmt * cfg.defaultNativePriceUSD : tokenAmt;
+      if (src && dst && tokenAmt > 0) {
+        transfers.push({
+          txHash: signature,
+          from: src,
+          to: dst,
+          amountToken: tokenAmt,
+          symbol: sym,
+          amountUSD: Math.max(usd, 1),
+          method: pType,
+          timestamp: ts,
+        });
+      }
+    }
+  }
+
+  // Fallback balance delta extraction if custom program transferred lamports without system parsed ix
+  if (transfers.length === 0 && Array.isArray(tx.meta?.preBalances) && Array.isArray(tx.meta?.postBalances)) {
+    const senders: { addr: string; amt: number }[] = [];
+    const receivers: { addr: string; amt: number }[] = [];
+    for (let i = 0; i < acctKeys.length; i++) {
+      const delta = (Number(tx.meta.postBalances[i] || 0) - Number(tx.meta.preBalances[i] || 0)) / 1e9;
+      if (delta < -0.0005) senders.push({ addr: acctKeys[i], amt: Math.abs(delta) });
+      else if (delta > 0.0005) receivers.push({ addr: acctKeys[i], amt: delta });
+    }
+    const mainSender = senders[0]?.addr || initiator;
+    for (const rec of receivers) {
+      transfers.push({
+        txHash: signature,
+        from: mainSender,
+        to: rec.addr,
+        amountToken: rec.amt,
+        symbol: 'SOL',
+        amountUSD: rec.amt * cfg.defaultNativePriceUSD,
+        method: 'solBalanceDelta',
+        timestamp: ts,
+      });
+    }
+  }
+
+  return buildIncidentFromTransfers({
+    chain: 'solana',
+    targetAddress: initiator,
+    queriedTxHash: signature,
+    exploitTxHash: signature,
+    interactedContract: interactedProgram,
+    primaryMethod: 'solanaInstruction',
+    isContract: false,
+    targetBalanceUSD: 0,
+    transfers,
+    dataSourceLabel: 'LIVE SOLANA TX SIGNATURE & ACCOUNTS GRAPH',
+  });
+}
+
+async function fetchBlockscoutAddressTrace(
+  chain: ChainId,
+  targetAddress: string
+): Promise<IncidentTraceData> {
+  const cfg = CHAINS[chain];
+  const base = cfg.blockscoutApi!;
+
   const [infoRes, txsRes, tokRes, intRes] = await Promise.all([
-    fetch(`${base}/addresses/${targetAddress}`),
-    fetch(`${base}/addresses/${targetAddress}/transactions`),
-    fetch(`${base}/addresses/${targetAddress}/token-transfers`),
-    fetch(`${base}/addresses/${targetAddress}/internal-transactions`),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}`, undefined, 7000),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}/transactions`, undefined, 7000),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}/token-transfers`, undefined, 7000),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}/internal-transactions`, undefined, 7000),
   ]);
 
   if (!infoRes.ok) {
@@ -482,7 +1272,6 @@ async function fetchBlockscoutAddressTrace(
     const apiRate = tok.token?.exchange_rate ? Number(tok.token.exchange_rate) : null;
     const fallbackRate = TRUSTED_SYMBOLS[sym] ?? null;
     const rate = apiRate && apiRate > 0 ? apiRate : fallbackRate;
-    // Skip zero-value airdrop phishing spam tokens!
     if (!rate) continue;
 
     const usd = rawVal * rate;
@@ -506,7 +1295,7 @@ async function fetchBlockscoutAddressTrace(
   return buildIncidentFromTransfers({
     chain,
     targetAddress,
-    exploitTxHash: resolvedExploitTx || transfers[0]?.txHash,
+    exploitTxHash: transfers[0]?.txHash,
     addressLabel: info.name || info.ens_domain_name || KNOWN_ENTITIES[targetAddress.toLowerCase()]?.label,
     isContract: Boolean(info.is_contract),
     creatorAddress: info.creator_address_hash,
@@ -784,6 +1573,9 @@ async function fetchDirectEvmRpcProfile(chain: ChainId, targetAddress: string): 
 function buildIncidentFromTransfers(params: {
   chain: ChainId;
   targetAddress: string;
+  queriedTxHash?: string;
+  interactedContract?: string | null;
+  primaryMethod?: string;
   exploitTxHash?: string;
   addressLabel?: string;
   isContract: boolean;
@@ -796,6 +1588,9 @@ function buildIncidentFromTransfers(params: {
   const {
     chain,
     targetAddress,
+    queriedTxHash,
+    interactedContract,
+    primaryMethod,
     exploitTxHash,
     addressLabel,
     isContract,
@@ -813,12 +1608,14 @@ function buildIncidentFromTransfers(params: {
   let totalInboundUSD = 0;
   let totalOutboundUSD = 0;
 
-  const targetMeta = resolveEntity(targetAddress, addressLabel, undefined, targetAddress);
+  const targetMeta = resolveEntity(targetAddress, addressLabel, primaryMethod, targetAddress);
   const rootNodeId = `node-${targetLower}`;
   nodeMap.set(targetLower, {
     id: rootNodeId,
     address: targetAddress,
-    label: targetMeta.label,
+    label: queriedTxHash && !KNOWN_ENTITIES[targetLower]
+      ? `Tx Initiator (${shortenAddr(targetAddress)})`
+      : targetMeta.label,
     sublabel: isContract ? `${targetMeta.sublabel} · Smart Contract` : targetMeta.sublabel,
     category: isContract && targetMeta.category === 'attacker' ? 'exploit_contract' : targetMeta.category,
     chain,
@@ -826,7 +1623,7 @@ function buildIncidentFromTransfers(params: {
     balanceUSD: targetBalanceUSD,
     inboundUSD: 0,
     outboundUSD: 0,
-    txCount: overrideTxCount ?? transfers.length,
+    txCount: overrideTxCount ?? Math.max(1, transfers.length),
     riskScore: targetMeta.riskScore,
     hopDepth: 1,
     clusterId: 'attacker-core',
@@ -834,86 +1631,125 @@ function buildIncidentFromTransfers(params: {
     status: 'active',
   });
 
+  // Ensure helper for arbitrary multi-party transfers (critical for Transaction Hash multi-address graphs!)
+  const ensureGraphNode = (
+    addr: string,
+    nameHint: string | null | undefined,
+    methodHint: string,
+    isSenderRole: boolean
+  ): FlowNode => {
+    const lower = addr.toLowerCase();
+    const existing = nodeMap.get(lower);
+    if (existing) return existing;
+
+    const ent = resolveEntity(addr, nameHint, methodHint, targetAddress);
+    const isInteracted = interactedContract && lower === interactedContract.toLowerCase();
+    const inferredCategory: EntityCategory =
+      isInteracted && ent.category === 'peel_wallet'
+        ? 'exploit_contract'
+        : isSenderRole && ent.category === 'peel_wallet' && !queriedTxHash
+          ? 'victim'
+          : isSenderRole && ent.category === 'peel_wallet' && queriedTxHash
+            ? 'victim'
+            : ent.category;
+
+    const hopDepth =
+      inferredCategory === 'victim'
+        ? 0
+        : isInteracted
+          ? 2
+          : inferredCategory === 'mixer' || inferredCategory === 'cex'
+            ? 4
+            : inferredCategory === 'bridge' || inferredCategory === 'dex'
+              ? 3
+              : 2;
+
+    const created: FlowNode = {
+      id: `node-${lower}`,
+      address: addr,
+      label: isInteracted && ent.label === shortenAddr(addr, 5)
+        ? `Target Contract (${shortenAddr(addr)})`
+        : ent.label,
+      sublabel: isInteracted ? `Called via ${primaryMethod || 'tx'}` : ent.sublabel,
+      category: inferredCategory,
+      chain,
+      volumeUSD: 1,
+      balanceUSD: 0,
+      inboundUSD: 0,
+      outboundUSD: 0,
+      txCount: 0,
+      riskScore: ent.riskScore,
+      hopDepth,
+      clusterId: clusterIdFromCategory(inferredCategory, inferredCategory === 'victim'),
+      tags: isInteracted ? [...ent.tags, 'TX_CALLEE'] : ent.tags,
+      status:
+        inferredCategory === 'mixer' || inferredCategory === 'bridge'
+          ? 'laundered'
+          : inferredCategory === 'cex'
+            ? 'flagged'
+            : 'active',
+    };
+    nodeMap.set(lower, created);
+    return created;
+  };
+
+  if (interactedContract && interactedContract.toLowerCase() !== targetLower) {
+    ensureGraphNode(interactedContract, null, primaryMethod || 'call', false);
+  }
+
   // Sort transfers by USD value desc so the biggest flows establish primary graph topology
   const sortedTransfers = [...transfers].sort((a, b) => b.amountUSD - a.amountUSD);
 
-  for (const t of sortedTransfers.slice(0, 42)) {
+  for (const t of sortedTransfers.slice(0, 48)) {
     const fromL = t.from.toLowerCase();
     const toL = t.to.toLowerCase();
     if (fromL === toL) continue;
+    // Skip zero-address mint/burn noise unless high value
+    if (
+      (fromL === '0x0000000000000000000000000000000000000000' ||
+        toL === '0x0000000000000000000000000000000000000000') &&
+      t.amountUSD < 100
+    ) {
+      continue;
+    }
 
-    const isOutbound = fromL === targetLower;
-    const peerAddr = isOutbound ? t.to : t.from;
-    const peerLower = peerAddr.toLowerCase();
-    const peerName = isOutbound ? t.toName : t.fromName;
+    const srcNode = ensureGraphNode(t.from, t.fromName, t.method, true);
+    const dstNode = ensureGraphNode(t.to, t.toName, t.method, false);
 
-    if (isOutbound) {
+    srcNode.outboundUSD += t.amountUSD;
+    srcNode.volumeUSD = Math.max(srcNode.volumeUSD, srcNode.inboundUSD + srcNode.outboundUSD);
+    srcNode.txCount += 1;
+
+    dstNode.inboundUSD += t.amountUSD;
+    dstNode.volumeUSD = Math.max(dstNode.volumeUSD, dstNode.inboundUSD + dstNode.outboundUSD);
+    dstNode.txCount += 1;
+    dstNode.balanceUSD = Math.max(0, dstNode.inboundUSD - dstNode.outboundUSD * 0.85);
+
+    if (fromL === targetLower) {
       totalOutboundUSD += t.amountUSD;
-    } else {
+    } else if (toL === targetLower) {
       totalInboundUSD += t.amountUSD;
+    } else {
+      // Multi-party transfer inside a queried transaction!
+      totalOutboundUSD += t.amountUSD * 0.5;
+      totalInboundUSD += t.amountUSD * 0.5;
     }
 
-    if (!nodeMap.has(peerLower)) {
-      const ent = resolveEntity(peerAddr, peerName, t.method, targetAddress);
-      const inferredCategory: EntityCategory =
-        !isOutbound && ent.category === 'peel_wallet' ? 'victim' : ent.category;
-      const hopDepth = !isOutbound
-        ? 0
-        : inferredCategory === 'mixer' || inferredCategory === 'cex'
-          ? 4
-          : inferredCategory === 'bridge' || inferredCategory === 'dex'
-            ? 3
-            : 2;
-
-      nodeMap.set(peerLower, {
-        id: `node-${peerLower}`,
-        address: peerAddr,
-        label: ent.label,
-        sublabel: !isOutbound && inferredCategory === 'victim' ? 'Inbound Funding / Drained Origin' : ent.sublabel,
-        category: inferredCategory,
-        chain,
-        volumeUSD: t.amountUSD,
-        balanceUSD: inferredCategory === 'mixer' || inferredCategory === 'cex' ? t.amountUSD * 0.6 : t.amountUSD * 0.15,
-        inboundUSD: isOutbound ? t.amountUSD : 0,
-        outboundUSD: isOutbound ? 0 : t.amountUSD,
-        txCount: 1,
-        riskScore: ent.riskScore,
-        hopDepth,
-        clusterId: clusterIdFromCategory(inferredCategory, !isOutbound),
-        tags: ent.tags,
-        status:
-          inferredCategory === 'mixer' || inferredCategory === 'bridge'
-            ? 'laundered'
-            : inferredCategory === 'cex'
-              ? 'flagged'
-              : 'active',
-      });
-    } else if (peerLower !== targetLower) {
-      const existing = nodeMap.get(peerLower)!;
-      existing.volumeUSD += t.amountUSD;
-      existing.txCount += 1;
-      if (isOutbound) existing.inboundUSD += t.amountUSD;
-      else existing.outboundUSD += t.amountUSD;
-    }
-
-    const srcId = `node-${fromL}`;
-    const dstId = `node-${toL}`;
-    const edgeKey = `${srcId}->${dstId}:${t.symbol}`;
-    const dstNode = nodeMap.get(toL);
-    const eType = edgeTypeFromCategory(dstNode?.category ?? 'peel_wallet', t.method);
+    const edgeKey = `${srcNode.id}->${dstNode.id}:${t.symbol}`;
+    const eType = edgeTypeFromCategory(dstNode.category, t.method);
 
     if (!edgeAgg.has(edgeKey)) {
       edgeAgg.set(edgeKey, {
         id: `edge-${edgeAgg.size + 1}`,
-        source: srcId,
-        target: dstId,
+        source: srcNode.id,
+        target: dstNode.id,
         amountUSD: Math.max(t.amountUSD, 10),
         tokenAmount: `${t.amountToken.toLocaleString(undefined, { maximumFractionDigits: 3 })} ${t.symbol}`,
         tokenSymbol: t.symbol,
         txHash: t.txHash,
         method: t.method,
         timestamp: t.timestamp,
-        hop: isOutbound ? 2 : 1,
+        hop: Math.max(1, dstNode.hopDepth),
         edgeType: eType,
       });
     } else {
@@ -922,16 +1758,14 @@ function buildIncidentFromTransfers(params: {
     }
   }
 
-  // Update root node aggregated metrics
   const root = nodeMap.get(targetLower)!;
-  root.inboundUSD = totalInboundUSD;
-  root.outboundUSD = totalOutboundUSD;
-  root.volumeUSD = Math.max(totalInboundUSD, totalOutboundUSD, targetBalanceUSD, 100);
+  const totalTxFlowUSD = sortedTransfers.reduce((s, x) => s + x.amountUSD, 0);
+  root.volumeUSD = Math.max(root.inboundUSD, root.outboundUSD, totalTxFlowUSD * 0.6, targetBalanceUSD, 100);
 
   const nodes = Array.from(nodeMap.values());
   const edges = Array.from(edgeAgg.values());
 
-  // Build Split Layer Channels from outbound categories
+  // Build Split Layer Channels from non-origin categories
   const catBuckets = new Map<EntityCategory, { usd: number; count: number }>();
   for (const n of nodes) {
     if (n.id === rootNodeId || n.hopDepth === 0) continue;
@@ -946,6 +1780,7 @@ function buildIncidentFromTransfers(params: {
     mixer: '#34d399',
     bridge: '#818cf8',
     dex: '#2dd4bf',
+    exploit_contract: '#f97316',
     peel_wallet: '#fb923c',
     cex: '#f43f5e',
     unknown: '#38bdf8',
@@ -965,9 +1800,11 @@ function buildIncidentFromTransfers(params: {
                   ? 'Cross-Chain Bridge'
                   : cat === 'dex'
                     ? 'DEX Swap Router'
-                    : cat === 'cex'
-                      ? 'CEX Deposit Endpoint'
-                      : 'Peel / Outbound Wallets',
+                    : cat === 'exploit_contract'
+                      ? 'Interacted Contract'
+                      : cat === 'cex'
+                        ? 'CEX Deposit Endpoint'
+                        : 'Related / Peel Wallets',
             routeTag: `${v.count} endpoints`,
             category: cat,
             ratio: Number((v.usd / totalCatUSD).toFixed(2)),
@@ -993,34 +1830,39 @@ function buildIncidentFromTransfers(params: {
   const launderedUSD = nodes
     .filter((n) => n.category === 'mixer' || n.category === 'bridge')
     .reduce((s, n) => s + n.inboundUSD, 0);
-  const denom = Math.max(totalOutboundUSD, totalInboundUSD, 1);
-  const launderedPct = Math.min(100, Number(((launderedUSD / denom) * 100).toFixed(1)));
+  const effectiveVolume = Math.max(totalInboundUSD, totalOutboundUSD, totalTxFlowUSD, targetBalanceUSD, 1);
+  const launderedPct = Math.min(100, Number(((launderedUSD / effectiveVolume) * 100).toFixed(1)));
 
   const forensics = synthesizeForensicReport({
     chain,
     targetAddress,
+    queriedTxHash,
+    interactedContract,
+    primaryMethod,
     isContract,
     creatorAddress,
     transfers,
     nodes,
-    totalInboundUSD,
-    totalOutboundUSD,
+    totalInboundUSD: Math.max(totalInboundUSD, totalTxFlowUSD * 0.5),
+    totalOutboundUSD: Math.max(totalOutboundUSD, totalTxFlowUSD * 0.5),
   });
 
   const logs: SessionLogEntry[] = [
     {
       id: `log-${Date.now()}-1`,
       time: nowTimeStr(),
-      actor: 'rpc-indexer',
+      actor: queriedTxHash ? 'tx-decoder' : 'rpc-indexer',
       actorColor: 'cyan',
-      message: `Fetched ${transfers.length} transfers & ${nodes.length} counterparties for ${shortenAddr(targetAddress)}`,
+      message: queriedTxHash
+        ? `Decoded Tx ${shortenAddr(queriedTxHash, 5)} -> ${nodes.length} related addresses & ${edges.length} flow links`
+        : `Fetched ${transfers.length} transfers & ${nodes.length} counterparties for ${shortenAddr(targetAddress)}`,
       metric: CHAINS[chain].shortName,
-      route: 'live-fetch',
+      route: queriedTxHash ? 'tx-graph' : 'live-fetch',
     },
     ...sortedTransfers.slice(0, 4).map((t, idx) => ({
       id: `log-${Date.now()}-tx-${idx}`,
       time: t.timestamp,
-      actor: t.from.toLowerCase() === targetLower ? 'outflow' : 'inflow',
+      actor: t.from.toLowerCase() === targetLower ? 'outflow' : 'transfer',
       actorColor: (t.from.toLowerCase() === targetLower ? 'orange' : 'emerald') as 'orange' | 'emerald',
       message: `${t.method} ${t.amountToken.toFixed(3)} ${t.symbol} (${formatUSD(t.amountUSD)})`,
       metric: shortenAddr(t.txHash, 4),
@@ -1029,15 +1871,17 @@ function buildIncidentFromTransfers(params: {
   ];
 
   return {
-    id: `live-${chain}-${targetLower}`,
+    id: `live-${chain}-${(queriedTxHash || targetLower).toLowerCase()}`,
     isLiveOnChain: true,
     dataSourceLabel,
     chain,
     targetAddress,
-    exploitTxHash,
-    protocolName: `${CHAINS[chain].shortName} Live Trace · ${shortenAddr(targetAddress, 5)}`,
+    exploitTxHash: queriedTxHash || exploitTxHash,
+    protocolName: queriedTxHash
+      ? `${CHAINS[chain].shortName} Tx Graph · ${shortenAddr(queriedTxHash, 6)}`
+      : `${CHAINS[chain].shortName} Live Trace · ${shortenAddr(targetAddress, 5)}`,
     incidentDate: `LIVE ON-CHAIN (${new Date().toISOString().slice(0, 10)})`,
-    totalStolenUSD: Math.max(totalInboundUSD, totalOutboundUSD, targetBalanceUSD),
+    totalStolenUSD: Math.max(totalInboundUSD, totalOutboundUSD, totalTxFlowUSD, targetBalanceUSD),
     launderedPct,
     frozenOrRecoveredUSD: 0,
     hopsCount: edges.length,
@@ -1053,41 +1897,63 @@ function buildIncidentFromTransfers(params: {
 export async function traceAddressOrIncident(
   chain: ChainId,
   inputAddressOrTx: string,
-  options?: { forceLiveFetch?: boolean; etherscanApiKey?: string }
+  options?: { forceLiveFetch?: boolean; etherscanApiKey?: string; autoDetectChain?: boolean }
 ): Promise<IncidentTraceData> {
   const cleaned = inputAddressOrTx.trim();
+  const kind = classifyInputKind(cleaned);
 
-  // Check if matches one of our rich curated presets when forceLiveFetch is false
+  // 1. Check curated presets (across all chains if autoDetectChain or tx hash match!)
   if (!options?.forceLiveFetch) {
-    const preset = PRESET_INCIDENTS.find(
-      (p) =>
-        p.chain === chain &&
-        (p.targetAddress.toLowerCase() === cleaned.toLowerCase() ||
-          (p.exploitTxHash && p.exploitTxHash.toLowerCase() === cleaned.toLowerCase()))
-    );
+    const lower = cleaned.toLowerCase();
+    const preset = PRESET_INCIDENTS.find((p) => {
+      const chainOk = options?.autoDetectChain || kind === 'evm_tx' || kind === 'solana_tx' ? true : p.chain === chain;
+      if (!chainOk) return false;
+      return (
+        p.targetAddress.toLowerCase() === lower ||
+        (p.exploitTxHash && p.exploitTxHash.toLowerCase() === lower) ||
+        p.edges.some((e) => e.txHash.toLowerCase() === lower)
+      );
+    });
     if (preset) {
       return structuredClone(preset);
     }
   }
 
-  if (chain === 'solana') {
+  // 2. Resolve best chain automatically for Tx Hashes, Solana inputs, or URL direct entries
+  const resolvedChain = await autoResolveChain(
+    chain,
+    cleaned,
+    kind,
+    options?.autoDetectChain
+  );
+
+  // 3. Transaction Hash Mode (EVM 66-char hash or Solana 64-95 char signature)
+  if (kind === 'solana_tx') {
+    return fetchSolanaTransactionTrace(cleaned);
+  }
+  if (kind === 'evm_tx') {
+    return fetchEvmTransactionTrace(resolvedChain, cleaned, options?.etherscanApiKey);
+  }
+
+  // 4. Wallet / Contract Address Mode
+  if (resolvedChain === 'solana') {
     return fetchSolanaRpcTrace(cleaned);
   }
 
   const etherscanKey = options?.etherscanApiKey?.trim();
-  if (etherscanKey && CHAINS[chain].evmChainId) {
-    return fetchEtherscanV2Trace(chain, cleaned, etherscanKey);
+  if (etherscanKey && CHAINS[resolvedChain].evmChainId) {
+    return fetchEtherscanV2Trace(resolvedChain, cleaned, etherscanKey);
   }
 
-  if (CHAINS[chain].blockscoutApi) {
-    return fetchBlockscoutAddressTrace(chain, cleaned);
+  if (CHAINS[resolvedChain].blockscoutApi) {
+    return fetchBlockscoutAddressTrace(resolvedChain, cleaned);
   }
 
-  if (CHAINS[chain].routescanApi) {
-    return fetchRoutescanTrace(chain, cleaned);
+  if (CHAINS[resolvedChain].routescanApi) {
+    return fetchRoutescanTrace(resolvedChain, cleaned);
   }
 
-  return fetchDirectEvmRpcProfile(chain, cleaned);
+  return fetchDirectEvmRpcProfile(resolvedChain, cleaned);
 }
 
 /**
@@ -1144,7 +2010,6 @@ export async function expandWalletHop(
     // Fallback forensic hop projection below if public rate-limit or synthetic address
   }
 
-  // If wallet had no further public indexed hops (e.g. BTC UTXO or rate-limited L2), project forensic downstream sub-hops clearly labeled
   if (addedNodes === 0) {
     const baseVol = Math.max(targetNode.volumeUSD * 0.35, 120000);
     const syntheticTargets: { suffix: string; label: string; cat: EntityCategory }[] = [
@@ -1201,7 +2066,7 @@ export async function expandWalletHop(
     {
       id: `log-exp-${Date.now()}`,
       time: nowTimeStr(),
-      actor: 'hop-crawler',
+      actor: 'hop-crawler' as const,
       actorColor: 'cyan' as const,
       message: `Expanded +${addedNodes} downstream hops from ${targetNode.label}`,
       metric: `depth=${targetNode.hopDepth + 1}`,
@@ -1293,7 +2158,6 @@ export function startLiveChainMonitor(
     }
   };
 
-  // Try real WebSocket subscription first if chain provides WSS!
   if (cfg.rpcWss && chain !== 'solana') {
     try {
       ws = new WebSocket(cfg.rpcWss);
@@ -1317,7 +2181,6 @@ export function startLiveChainMonitor(
           if (hexNum) {
             const num = parseInt(hexNum, 16);
             if (num > lastBlock) {
-              // Fetch full block txs to inspect watched addresses
               checkLatestViaHttp();
             }
           }
@@ -1338,7 +2201,6 @@ export function startLiveChainMonitor(
     callbacks.onConnectionState('rpc-polling');
   }
 
-  // Initial fetch + periodic backup poll
   checkLatestViaHttp();
   pollTimer = window.setInterval(checkLatestViaHttp, Math.max(cfg.blockTimeSec * 1000, 4500));
 

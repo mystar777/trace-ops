@@ -19,6 +19,7 @@ export interface ChainConfig {
   blockscoutApi?: string;
   routescanApi?: string;
   rpcHttp: string;
+  archiveRpcHttp?: string;
   rpcWss?: string;
   blockTimeSec: number;
   accentColor: string;

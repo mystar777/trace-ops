@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Check,
   Compass,
+  Link2,
   Pause,
   Play,
   Radar,
@@ -20,8 +22,11 @@ import { SessionLogTerminal } from './components/SessionLogTerminal';
 import { CHAINS } from './data/knownEntities';
 import { PRESET_INCIDENTS } from './data/presetIncidents';
 import {
+  buildSharePath,
+  classifyInputKind,
   expandWalletHop,
   formatUSD,
+  parseLocationRoute,
   shortenAddr,
   startLiveChainMonitor,
   traceAddressOrIncident,
@@ -38,9 +43,16 @@ type ViewTab = 'topology' | 'bubble' | 'dual' | 'forensics';
 const STORAGE_KEY_ETHERSCAN = 'traceops_etherscan_v2_key';
 
 export function App() {
-  const [selectedChain, setSelectedChain] = useState<ChainId>('ethereum');
+  const initialRoute = parseLocationRoute(
+    window.location.pathname,
+    window.location.search
+  );
+
+  const [selectedChain, setSelectedChain] = useState<ChainId>(
+    initialRoute.chain ?? PRESET_INCIDENTS[0].chain
+  );
   const [walletInput, setWalletInput] = useState<string>(
-    PRESET_INCIDENTS[0].targetAddress
+    initialRoute.target ?? PRESET_INCIDENTS[0].targetAddress
   );
   const [traceData, setTraceData] = useState<IncidentTraceData>(() =>
     structuredClone(PRESET_INCIDENTS[0])
@@ -50,9 +62,10 @@ export function App() {
   );
 
   const [activeTab, setActiveTab] = useState<ViewTab>('dual');
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(Boolean(initialRoute.target));
   const [isExpanding, setIsExpanding] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
 
   // Live stream simulation + ambient pulse tick
   const [isSimulating, setIsSimulating] = useState<boolean>(true);
@@ -103,7 +116,7 @@ export function App() {
     return () => cleanups.forEach((fn) => fn());
   }, [activeTab]);
 
-  // Ambient & Live Incident Replay Stream Ticker (Pure outside-updater log append!)
+  // Ambient & Live Incident Replay Stream Ticker
   const tickRef = useRef<number>(0);
   const logSeqRef = useRef<number>(1);
 
@@ -201,23 +214,46 @@ export function App() {
   const executeTrace = useCallback(
     async (
       chainArg: ChainId,
-      addressArg: string,
-      forceLiveFetch = false
+      addressOrTxArg: string,
+      opts?: {
+        forceLiveFetch?: boolean;
+        autoDetectChain?: boolean;
+        historyMode?: 'push' | 'replace' | 'none';
+      }
     ) => {
-      const target = addressArg.trim();
+      const target = addressOrTxArg.trim();
       if (!target) return;
+      const kind = classifyInputKind(target);
+      const isTxInput = kind === 'evm_tx' || kind === 'solana_tx';
+
       setErrorMsg(null);
       setIsLoading(true);
       try {
         const result = await traceAddressOrIncident(chainArg, target, {
-          forceLiveFetch,
+          forceLiveFetch: opts?.forceLiveFetch,
           etherscanApiKey: etherscanKey,
+          autoDetectChain: opts?.autoDetectChain,
         });
         setTraceData(result);
         setLogs(result.logs);
         setLiveBlock(0);
         setSelectedChain(result.chain);
-        setWalletInput(result.targetAddress);
+
+        // Preserve Tx Hash in input & URL if user searched a Tx Hash; otherwise normalized address
+        const canonicalTarget = isTxInput ? target : result.targetAddress;
+        setWalletInput(canonicalTarget);
+
+        const mode = opts?.historyMode ?? 'push';
+        if (mode !== 'none') {
+          const nextUrl = buildSharePath(result.chain, canonicalTarget);
+          if (window.location.pathname + window.location.search !== nextUrl) {
+            if (mode === 'replace') {
+              window.history.replaceState(null, '', nextUrl);
+            } else {
+              window.history.pushState(null, '', nextUrl);
+            }
+          }
+        }
       } catch (err) {
         const message =
           err instanceof Error ? err.message : '온체인 데이터 조회 중 오류가 발생했습니다.';
@@ -229,6 +265,40 @@ export function App() {
     [etherscanKey]
   );
 
+  // Auto-run trace when page opens via URL path/query (e.g. /0xHASH or /0xADDRESS) + handle Back/Forward!
+  const didInitUrlRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!didInitUrlRef.current) {
+      didInitUrlRef.current = true;
+      const route = parseLocationRoute(window.location.pathname, window.location.search);
+      if (route.target) {
+        executeTrace(route.chain ?? 'ethereum', route.target, {
+          autoDetectChain: !route.explicitChain,
+          historyMode: 'replace',
+        });
+      }
+    }
+
+    const onPopState = () => {
+      const route = parseLocationRoute(window.location.pathname, window.location.search);
+      if (route.target) {
+        executeTrace(route.chain ?? 'ethereum', route.target, {
+          autoDetectChain: !route.explicitChain,
+          historyMode: 'none',
+        });
+      } else {
+        const def = structuredClone(PRESET_INCIDENTS[0]);
+        setSelectedChain(def.chain);
+        setWalletInput(def.targetAddress);
+        setTraceData(def);
+        setLogs(def.logs);
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [executeTrace]);
+
   const handleLoadPreset = (presetId: string) => {
     const found = PRESET_INCIDENTS.find((p) => p.id === presetId);
     if (!found) return;
@@ -239,6 +309,15 @@ export function App() {
     setLiveBlock(0);
     setTraceData(cloned);
     setLogs(cloned.logs);
+    window.history.pushState(null, '', buildSharePath(cloned.chain, cloned.targetAddress));
+  };
+
+  const handleCopyShareLink = async () => {
+    const currentTarget = walletInput.trim() || traceData.targetAddress;
+    const shareUrl = `${window.location.origin}/${currentTarget}?chain=${selectedChain}`;
+    await navigator.clipboard.writeText(shareUrl);
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 1800);
   };
 
   const handleExpandNode = async (node: FlowNode) => {
@@ -307,14 +386,19 @@ export function App() {
       };
       const nextChain = chainPart ? mapChain[chainPart.toLowerCase()] ?? selectedChain : selectedChain;
       if (addrPart) {
-        executeTrace(nextChain, addrPart, parts.includes('--live'));
+        executeTrace(nextChain, addrPart, {
+          forceLiveFetch: parts.includes('--live'),
+          autoDetectChain: !chainPart,
+        });
       }
       return;
     }
 
-    // If user pasted a raw address directly in CLI
     if (raw.startsWith('0x') || raw.length >= 32) {
-      executeTrace(selectedChain, raw, true);
+      executeTrace(selectedChain, raw.trim(), {
+        forceLiveFetch: true,
+        autoDetectChain: true,
+      });
     }
   };
 
@@ -327,6 +411,14 @@ export function App() {
       // ignore storage restriction
     }
   };
+
+  const inputKind = classifyInputKind(walletInput);
+  const inputBadgeText =
+    inputKind === 'evm_tx' || inputKind === 'solana_tx'
+      ? `TX HASH · ${traceData.nodes.length} 연관 주소`
+      : inputKind === 'evm_address' || inputKind === 'solana_address'
+        ? `ADDRESS · ${traceData.nodes.length} 노드`
+        : traceData.dataSourceLabel;
 
   const tabsList: { id: ViewTab; label: string }[] = [
     { id: 'dual', label: 'DUAL LIVE (흐름도 + 버블맵)' },
@@ -351,11 +443,22 @@ export function App() {
         </div>
 
         <div className="chrome-right">
+          <button
+            type="button"
+            className="chrome-icon-btn"
+            onClick={handleCopyShareLink}
+            title="현재 지갑 또는 트랜잭션 해시 직링크 복사 (https://trace.mystar777.xyz/...)"
+          >
+            {copiedLink ? <Check size={13} className="text-emerald" /> : <Link2 size={13} />}
+            <span>{copiedLink ? '직링크 복사됨' : '직링크 복사'}</span>
+          </button>
+
           <span className="live-rpc-badge">
             <span className="status-dot dot-emerald" />
             {CHAINS[traceData.chain].shortName}{' '}
             {liveBlock > 0 ? `#${liveBlock.toLocaleString()}` : 'RPC READY'}
           </span>
+
           <button
             type="button"
             className="chrome-icon-btn"
@@ -368,13 +471,13 @@ export function App() {
         </div>
       </header>
 
-      {/* Chain + Attacker Wallet Input Command Bar */}
-      <section className="command-search-bar" aria-label="체인 및 해킹 지갑 추적 입력">
+      {/* Chain + Attacker Wallet / Transaction Hash Input Command Bar */}
+      <section className="command-search-bar" aria-label="체인 및 지갑·트랜잭션 해시 추적 입력">
         <form
           className="trace-input-form"
           onSubmit={(e) => {
             e.preventDefault();
-            executeTrace(selectedChain, walletInput, false);
+            executeTrace(selectedChain, walletInput, { forceLiveFetch: false });
           }}
         >
           <div className="field-group">
@@ -401,7 +504,7 @@ export function App() {
 
           <div className="wallet-input-wrap">
             <label htmlFor="attacker-wallet-input" className="sr-only">
-              해킹범 지갑 주소 또는 익스플로잇 트랜잭션 해시
+              지갑 주소 또는 트랜잭션 해시 입력
             </label>
             <input
               id="attacker-wallet-input"
@@ -410,11 +513,15 @@ export function App() {
               minLength={26}
               value={walletInput}
               onChange={(e) => setWalletInput(e.target.value)}
-              placeholder="해킹범 지갑 주소(0x... / Solana) 또는 익스플로잇 Tx Hash 입력..."
+              placeholder="지갑 주소(0x... / SOL) 또는 트랜잭션 해시(0x64자리 / SOL Signature) 입력..."
               className="wallet-input"
               spellCheck={false}
             />
-            <span className="datasource-tag">{traceData.dataSourceLabel}</span>
+            <span
+              className={`datasource-tag ${inputKind === 'evm_tx' || inputKind === 'solana_tx' ? 'is-tx-badge' : ''}`}
+            >
+              {inputBadgeText}
+            </span>
           </div>
 
           <button type="submit" className="trace-submit-btn" disabled={isLoading}>
@@ -426,8 +533,10 @@ export function App() {
             type="button"
             className="live-fetch-btn"
             disabled={isLoading}
-            onClick={() => executeTrace(selectedChain, walletInput, true)}
-            title="프리셋 대신 현재 시점의 실제 블록체인 RPC/인덱서 데이터를 직접 조회합니다"
+            onClick={() =>
+              executeTrace(selectedChain, walletInput, { forceLiveFetch: true })
+            }
+            title="프리셋 대신 현재 시점의 실제 블록체인 트랜잭션 영수증/지갑 데이터를 직접 조회합니다"
           >
             <RefreshCw size={14} className={isLoading ? 'spin' : ''} />
             <span>실시간 온체인 조회</span>
@@ -476,7 +585,7 @@ export function App() {
         )}
       </section>
 
-      {/* Top Navigation Tablist + Color Legend Strip (Matching Attached Video Header!) */}
+      {/* Top Navigation Tablist + Color Legend Strip */}
       <div className="tactical-subheader">
         <div
           className="tactical-tablist"
@@ -531,7 +640,7 @@ export function App() {
         </div>
       </div>
 
-      {/* Main Tactical Workspace: Left Forensic Advisor + Right Visualization Panels */}
+      {/* Main Tactical Workspace */}
       <main className="workspace-grid">
         <ForensicAdvisorSidebar
           data={traceData}
@@ -540,7 +649,7 @@ export function App() {
         />
 
         <div className="panels-host">
-          {/* TAB 1: DUAL LIVE VIEW (Flow Topology + Bubble Cluster Map side-by-side!) */}
+          {/* TAB 1: DUAL LIVE VIEW */}
           <div
             ref={panelDualRef}
             role="tabpanel"
@@ -639,7 +748,7 @@ export function App() {
             </div>
           </div>
 
-          {/* TAB 4: EXPLOIT FORENSICS & CODE ROOT-CAUSE */}
+          {/* TAB 4: EXPLOIT FORENSICS */}
           <div
             ref={panelForensicsRef}
             role="tabpanel"
@@ -669,7 +778,9 @@ export function App() {
         isExpanding={isExpanding}
         onClose={() => setInspectedNode(null)}
         onExpandNode={handleExpandNode}
-        onPivotTarget={(addr) => executeTrace(selectedChain, addr, true)}
+        onPivotTarget={(addrOrTx) =>
+          executeTrace(selectedChain, addrOrTx, { forceLiveFetch: true })
+        }
       />
 
       <SettingsDialog
