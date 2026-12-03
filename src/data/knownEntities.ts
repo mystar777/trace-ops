@@ -82,7 +82,7 @@ export const CHAINS: Record<ChainId, ChainConfig> = {
     defaultNativePriceUSD: 0.42,
     explorerUrl: 'https://polygonscan.com',
     rpcHttp: 'https://polygon-bor-rpc.publicnode.com',
-    archiveRpcHttp: 'https://polygon-rpc.com',
+    archiveRpcHttp: 'https://polygon-bor-rpc.publicnode.com',
     rpcWss: 'wss://polygon-bor-rpc.publicnode.com',
     blockTimeSec: 2,
     accentColor: '#a855f7',

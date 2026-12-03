@@ -804,15 +804,20 @@ async function fetchEvmTransactionTrace(
   if (cfg.blockscoutApi) {
     const base = cfg.blockscoutApi;
     const [txRes, tokRes, intRes] = await Promise.all([
-      fetchWithTimeout(`${base}/transactions/${txHash}`, undefined, 6500),
-      fetchWithTimeout(`${base}/transactions/${txHash}/token-transfers`, undefined, 6500),
-      fetchWithTimeout(`${base}/transactions/${txHash}/internal-transactions`, undefined, 6500),
+      fetchWithTimeout(`${base}/transactions/${txHash}`, undefined, 12000).catch(() => null),
+      fetchWithTimeout(`${base}/transactions/${txHash}/token-transfers`, undefined, 8000).catch(
+        () => null
+      ),
+      // Internal-tx indexing on Blockscout can occasionally lag; treat as best-effort!
+      fetchWithTimeout(`${base}/transactions/${txHash}/internal-transactions`, undefined, 4000).catch(
+        () => null
+      ),
     ]);
 
-    if (txRes.ok) {
+    if (txRes && txRes.ok) {
       const txJson = await txRes.json();
-      const tokJson = tokRes.ok ? await tokRes.json() : { items: txJson.token_transfers || [] };
-      const intJson = intRes.ok ? await intRes.json() : { items: [] };
+      const tokJson = tokRes && tokRes.ok ? await tokRes.json() : { items: txJson.token_transfers || [] };
+      const intJson = intRes && intRes.ok ? await intRes.json() : { items: [] };
 
       initiator = txJson.from?.hash || '';
       interactedContract = txJson.to?.hash || txJson.created_contract?.hash || null;
@@ -1207,20 +1212,27 @@ async function fetchBlockscoutAddressTrace(
   const base = cfg.blockscoutApi!;
 
   const [infoRes, txsRes, tokRes, intRes] = await Promise.all([
-    fetchWithTimeout(`${base}/addresses/${targetAddress}`, undefined, 7000),
-    fetchWithTimeout(`${base}/addresses/${targetAddress}/transactions`, undefined, 7000),
-    fetchWithTimeout(`${base}/addresses/${targetAddress}/token-transfers`, undefined, 7000),
-    fetchWithTimeout(`${base}/addresses/${targetAddress}/internal-transactions`, undefined, 7000),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}`, undefined, 12000).catch(() => null),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}/transactions`, undefined, 10000).catch(
+      () => null
+    ),
+    fetchWithTimeout(`${base}/addresses/${targetAddress}/token-transfers`, undefined, 10000).catch(
+      () => null
+    ),
+    // Best-effort timeout on internal-transactions (can be slow on whale wallets like vitalik.eth)
+    fetchWithTimeout(`${base}/addresses/${targetAddress}/internal-transactions`, undefined, 3800).catch(
+      () => null
+    ),
   ]);
 
-  if (!infoRes.ok) {
-    throw new Error(`Blockscout API 응답 오류 (HTTP ${infoRes.status})`);
+  if (!infoRes || !infoRes.ok) {
+    return fetchDirectEvmRpcProfile(chain, targetAddress);
   }
 
   const info = await infoRes.json();
-  const txsJson = txsRes.ok ? await txsRes.json() : { items: [] };
-  const tokJson = tokRes.ok ? await tokRes.json() : { items: [] };
-  const intJson = intRes.ok ? await intRes.json() : { items: [] };
+  const txsJson = txsRes && txsRes.ok ? await txsRes.json() : { items: [] };
+  const tokJson = tokRes && tokRes.ok ? await tokRes.json() : { items: [] };
+  const intJson = intRes && intRes.ok ? await intRes.json() : { items: [] };
 
   const nativePrice = Number(info.exchange_rate) || cfg.defaultNativePriceUSD;
   const nativeBalance = (Number(info.coin_balance || '0') / 1e18) * nativePrice;

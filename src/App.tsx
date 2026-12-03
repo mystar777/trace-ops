@@ -272,9 +272,11 @@ export function App() {
       didInitUrlRef.current = true;
       const route = parseLocationRoute(window.location.pathname, window.location.search);
       if (route.target) {
-        executeTrace(route.chain ?? 'ethereum', route.target, {
-          autoDetectChain: !route.explicitChain,
-          historyMode: 'replace',
+        queueMicrotask(() => {
+          void executeTrace(route.chain ?? 'ethereum', route.target!, {
+            autoDetectChain: !route.explicitChain,
+            historyMode: 'replace',
+          });
         });
       }
     }
