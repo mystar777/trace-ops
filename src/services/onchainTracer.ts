@@ -129,40 +129,62 @@ export function classifyInputKind(raw: string): TargetInputKind {
 
 export function parseLocationRoute(
   pathname: string,
-  search: string
-): { target: string | null; chain: ChainId | null; explicitChain: boolean } {
-  const params = new URLSearchParams(search);
-  const queryChainRaw = (params.get('chain') || params.get('network') || '').toLowerCase();
+  search: string,
+  hash = ''
+): { target: string | null; chain: ChainId | null; explicitChain: boolean; fromLegacyPath: boolean } {
+  const rawHash = hash.replace(/^#/, '').trim();
+  const [hashPathPart, hashQueryPart = ''] = rawHash.split('?');
+
+  const mergedParams = new URLSearchParams(search);
+  if (hashQueryPart) {
+    const hp = new URLSearchParams(hashQueryPart);
+    hp.forEach((v, k) => mergedParams.set(k, v));
+  }
+
+  const queryChainRaw = (mergedParams.get('chain') || mergedParams.get('network') || '').toLowerCase();
   let chain: ChainId | null = CHAIN_ALIASES[queryChainRaw] ?? null;
   let explicitChain = Boolean(chain);
 
   const queryTarget =
-    params.get('q') || params.get('target') || params.get('tx') || params.get('address');
+    mergedParams.get('q') ||
+    mergedParams.get('target') ||
+    mergedParams.get('tx') ||
+    mergedParams.get('address');
 
-  const segments = pathname
-    .split('/')
-    .map((seg) => decodeURIComponent(seg.trim()))
-    .filter(Boolean);
+  const extractFromSegments = (rawPath: string): string | null => {
+    const segments = rawPath
+      .split('/')
+      .map((seg) => {
+        try {
+          return decodeURIComponent(seg.trim());
+        } catch {
+          return seg.trim();
+        }
+      })
+      .filter(Boolean);
 
-  let pathTarget: string | null = null;
-
-  for (const seg of segments) {
-    const lower = seg.toLowerCase();
-    if (lower === 'tx' || lower === 'address' || lower === 'wallet' || lower === 'trace') {
-      continue;
+    for (const seg of segments) {
+      const lower = seg.toLowerCase();
+      if (lower === 'tx' || lower === 'address' || lower === 'wallet' || lower === 'trace') {
+        continue;
+      }
+      if (!chain && CHAIN_ALIASES[lower]) {
+        chain = CHAIN_ALIASES[lower];
+        explicitChain = true;
+        continue;
+      }
+      if (classifyInputKind(seg) !== 'unknown') {
+        return seg;
+      }
     }
-    if (!chain && CHAIN_ALIASES[lower]) {
-      chain = CHAIN_ALIASES[lower];
-      explicitChain = true;
-      continue;
-    }
-    if (classifyInputKind(seg) !== 'unknown') {
-      pathTarget = seg;
-      break;
-    }
-  }
+    return null;
+  };
 
-  const finalTarget = (pathTarget || queryTarget || '').trim() || null;
+  const hashTarget = hashPathPart ? extractFromSegments(hashPathPart) : null;
+  const pathTarget = !hashTarget ? extractFromSegments(pathname) : null;
+  const fromLegacyPath = Boolean(!hashTarget && pathTarget);
+
+  const finalTarget = (hashTarget || pathTarget || queryTarget || '').trim() || null;
   if (finalTarget) {
     const kind = classifyInputKind(finalTarget);
     if ((kind === 'solana_tx' || kind === 'solana_address') && !explicitChain) {
@@ -170,13 +192,17 @@ export function parseLocationRoute(
     }
   }
 
-  return { target: finalTarget, chain, explicitChain };
+  return { target: finalTarget, chain, explicitChain, fromLegacyPath };
+}
+
+export function buildShareHash(chain: ChainId, target: string): string {
+  const clean = target.trim();
+  if (!clean) return '#/';
+  return chain === 'ethereum' ? `#/${clean}` : `#/${chain}/${clean}`;
 }
 
 export function buildSharePath(chain: ChainId, target: string): string {
-  const clean = target.trim();
-  if (!clean) return '/';
-  return `/${clean}?chain=${chain}`;
+  return `/${buildShareHash(chain, target)}`;
 }
 
 export function shortenAddr(addr: string, chars = 4): string {

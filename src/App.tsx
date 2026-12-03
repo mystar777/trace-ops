@@ -26,6 +26,7 @@ import { SessionLogTerminal } from './components/SessionLogTerminal';
 import { CHAINS } from './data/knownEntities';
 import { PRESET_INCIDENTS } from './data/presetIncidents';
 import {
+  buildShareHash,
   buildSharePath,
   classifyInputKind,
   expandWalletHop,
@@ -86,10 +87,53 @@ function loadSavedHistory(): TraceHistoryItem[] {
   return [makeDefaultHistoryItem()];
 }
 
+function initNavStateFromHistory(
+  savedRecent: TraceHistoryItem[],
+  routeTarget: string | null,
+  routeChain: ChainId | null
+): { stack: TraceHistoryItem[]; cursor: number } {
+  // Reverse newest-first recentHistory into chronological stack so Back button works even after refresh!
+  const chronological = [...savedRecent].reverse();
+  if (!routeTarget) {
+    return chronological.length > 0
+      ? { stack: chronological, cursor: chronological.length - 1 }
+      : { stack: [makeDefaultHistoryItem()], cursor: 0 };
+  }
+  const cleanL = routeTarget.trim().toLowerCase();
+  const idx = chronological.findIndex(
+    (item) =>
+      item.target.toLowerCase() === cleanL &&
+      (!routeChain || item.chain === routeChain)
+  );
+  if (idx >= 0) {
+    return { stack: chronological, cursor: idx };
+  }
+  const kind = classifyInputKind(routeTarget);
+  const newItem: TraceHistoryItem = {
+    key: `${routeChain ?? 'ethereum'}:${cleanL}`,
+    chain: routeChain ?? 'ethereum',
+    target: routeTarget.trim(),
+    label: shortenAddr(routeTarget.trim(), 5),
+    kind: kind === 'evm_tx' || kind === 'solana_tx' ? 'tx' : 'address',
+    volumeUSD: 0,
+    visitedAt: new Date().toTimeString().slice(0, 5),
+  };
+  const appended = [...chronological, newItem].slice(-30);
+  return { stack: appended, cursor: appended.length - 1 };
+}
+
+const LOADING_PHASES = [
+  'RPC 엔드포인트 연결 및 체인 상태 검증 중...',
+  '트랜잭션 영수증 및 ERC-20 이벤트 로그 디코딩 중...',
+  '자금 흐름 토폴로지·버블 클러스터·포렌식 재구성 중...',
+];
+
 export function App() {
+  const initialSaved = loadSavedHistory();
   const initialRoute = parseLocationRoute(
     window.location.pathname,
-    window.location.search
+    window.location.search,
+    window.location.hash
   );
 
   const [selectedChain, setSelectedChain] = useState<ChainId>(
@@ -105,26 +149,37 @@ export function App() {
     structuredClone(PRESET_INCIDENTS[0].logs)
   );
 
-  // Back / Forward session stack + persistent recent history
   const [navState, setNavState] = useState<{
     stack: TraceHistoryItem[];
     cursor: number;
   }>(() =>
-    initialRoute.target
-      ? { stack: [], cursor: -1 }
-      : { stack: [makeDefaultHistoryItem()], cursor: 0 }
+    initNavStateFromHistory(
+      initialSaved,
+      initialRoute.target,
+      initialRoute.chain
+    )
   );
   const { stack: navStack, cursor: navCursor } = navState;
 
-  const [recentHistory, setRecentHistory] = useState<TraceHistoryItem[]>(() =>
-    loadSavedHistory()
+  const [recentHistory, setRecentHistory] = useState<TraceHistoryItem[]>(
+    () => initialSaved
   );
 
   const [activeTab, setActiveTab] = useState<ViewTab>('dual');
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(initialRoute.target));
+  const [loadingPhaseIdx, setLoadingPhaseIdx] = useState<number>(0);
+  const [loadingLabel, setLoadingLabel] = useState<string>(
+    initialRoute.target ? shortenAddr(initialRoute.target, 6) : ''
+  );
+  const [statusAnnouncement, setStatusAnnouncement] = useState<string>('');
   const [isExpanding, setIsExpanding] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState<boolean>(false);
+
+  // Cache previously fetched traces so Back/Forward is fast + smooth!
+  const traceCacheRef = useRef<Map<string, IncidentTraceData>>(new Map());
+  const latestReqIdRef = useRef<number>(0);
+  const suppressHashEventRef = useRef<boolean>(false);
 
   // Live stream simulation + ambient pulse tick
   const [isSimulating, setIsSimulating] = useState<boolean>(true);
@@ -177,8 +232,38 @@ export function App() {
     return () => cleanups.forEach((fn) => fn());
   }, [activeTab]);
 
+  // Step through tactical loading phases while isLoading is active
+  useEffect(() => {
+    if (!isLoading) return;
+    const timer = window.setInterval(() => {
+      setLoadingPhaseIdx((prev) => (prev + 1) % LOADING_PHASES.length);
+    }, 850);
+    return () => window.clearInterval(timer);
+  }, [isLoading]);
+
+  const setHashWithoutReload = useCallback(
+    (chain: ChainId, target: string, mode: 'push' | 'replace') => {
+      const hashStr = buildShareHash(chain, target);
+      const desiredFull = `/${hashStr}`;
+      const currentFull = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (currentFull === desiredFull || (window.location.pathname === '/' && window.location.hash === hashStr)) {
+        return;
+      }
+      suppressHashEventRef.current = true;
+      if (mode === 'replace') {
+        window.history.replaceState(null, '', desiredFull);
+      } else {
+        window.history.pushState(null, '', desiredFull);
+      }
+      window.setTimeout(() => {
+        suppressHashEventRef.current = false;
+      }, 40);
+    },
+    []
+  );
+
   const recordHistoryVisit = useCallback(
-    (entry: TraceHistoryItem, pushToStack: boolean) => {
+    (entry: TraceHistoryItem, stackAction: 'push' | 'update_current' | 'none') => {
       setRecentHistory((prev) => {
         const deduped = [entry, ...prev.filter((x) => x.key !== entry.key)].slice(0, 15);
         try {
@@ -189,7 +274,7 @@ export function App() {
         return deduped;
       });
 
-      if (pushToStack) {
+      if (stackAction === 'push') {
         setNavState((prev) => {
           const currentTop = prev.cursor >= 0 ? prev.stack[prev.cursor] : undefined;
           if (currentTop && currentTop.key === entry.key) {
@@ -200,6 +285,13 @@ export function App() {
           const truncated = prev.stack.slice(0, prev.cursor + 1);
           const nextStack = [...truncated, entry].slice(-30);
           return { stack: nextStack, cursor: nextStack.length - 1 };
+        });
+      } else if (stackAction === 'update_current') {
+        setNavState((prev) => {
+          if (prev.cursor < 0 || prev.cursor >= prev.stack.length) return prev;
+          const copy = [...prev.stack];
+          copy[prev.cursor] = entry;
+          return { stack: copy, cursor: prev.cursor };
         });
       }
     },
@@ -217,7 +309,7 @@ export function App() {
       const next = tickRef.current;
       setPulseTick(next);
 
-      if (isSimulating && traceData.edges.length > 0) {
+      if (isSimulating && !isLoading && traceData.edges.length > 0) {
         const edges = traceData.edges;
         const sampleEdge = edges[next % edges.length];
         const srcNode = traceData.nodes.find((n) => n.id === sampleEdge.source);
@@ -264,7 +356,7 @@ export function App() {
     }, intervalMs);
 
     return () => window.clearInterval(id);
-  }, [isSimulating, traceData]);
+  }, [isSimulating, isLoading, traceData]);
 
   // Real Live Blockchain WebSocket / RPC Monitor!
   useEffect(() => {
@@ -308,23 +400,64 @@ export function App() {
       opts?: {
         forceLiveFetch?: boolean;
         autoDetectChain?: boolean;
-        historyMode?: 'push' | 'replace' | 'none';
-        skipNavStackPush?: boolean;
+        hashMode?: 'push' | 'replace' | 'none';
+        stackAction?: 'push' | 'update_current' | 'none';
       }
     ) => {
       const target = addressOrTxArg.trim();
       if (!target) return;
+
+      const reqId = ++latestReqIdRef.current;
       const kind = classifyInputKind(target);
       const isTxInput = kind === 'evm_tx' || kind === 'solana_tx';
+      const immediateChain: ChainId =
+        kind === 'solana_tx' || kind === 'solana_address' ? 'solana' : chainArg;
 
+      // 1. IMMEDIATE synchronous UI + Hash URL update (0ms perceived lag, zero page reload!)
       setErrorMsg(null);
+      setWalletInput(target);
+      setSelectedChain(immediateChain);
+      setLoadingPhaseIdx(0);
+      setLoadingLabel(`[${CHAINS[immediateChain].shortName}] ${shortenAddr(target, 6)}`);
       setIsLoading(true);
+      setStatusAnnouncement(`${shortenAddr(target, 5)} 온체인 데이터를 불러오는 중입니다.`);
+
+      const hashMode = opts?.hashMode ?? 'push';
+      if (hashMode !== 'none') {
+        setHashWithoutReload(immediateChain, target, hashMode);
+      }
+
+      const cacheKey = `${immediateChain}:${target.toLowerCase()}`;
       try {
-        const result = await traceAddressOrIncident(chainArg, target, {
-          forceLiveFetch: opts?.forceLiveFetch,
-          etherscanApiKey: etherscanKey,
-          autoDetectChain: opts?.autoDetectChain,
-        });
+        let result: IncidentTraceData;
+        const cached = !opts?.forceLiveFetch ? traceCacheRef.current.get(cacheKey) : undefined;
+
+        if (cached) {
+          // Brief 260ms tactical transition pulse so loading spinner/progress visibly confirms panel switch
+          await new Promise((r) => window.setTimeout(r, 260));
+          result = structuredClone(cached);
+        } else {
+          const startedAt = performance.now();
+          result = await traceAddressOrIncident(immediateChain, target, {
+            forceLiveFetch: opts?.forceLiveFetch,
+            etherscanApiKey: etherscanKey,
+            autoDetectChain: opts?.autoDetectChain,
+          });
+          // Ensure at least 260ms even for instant presets so panel loading feedback is clear & smooth
+          const elapsed = performance.now() - startedAt;
+          if (elapsed < 260) {
+            await new Promise((r) => window.setTimeout(r, 260 - elapsed));
+          }
+          traceCacheRef.current.set(cacheKey, structuredClone(result));
+          traceCacheRef.current.set(
+            `${result.chain}:${(isTxInput ? target : result.targetAddress).toLowerCase()}`,
+            structuredClone(result)
+          );
+        }
+
+        // Ignore stale response if user clicked another Back/Forward/Search in the meantime
+        if (reqId !== latestReqIdRef.current) return;
+
         setTraceData(result);
         setLogs(result.logs);
         setLiveBlock(0);
@@ -332,6 +465,11 @@ export function App() {
 
         const canonicalTarget = isTxInput ? target : result.targetAddress;
         setWalletInput(canonicalTarget);
+
+        // If auto-chain detection switched chains (e.g. Arbitrum tx), update hash cleanly via replaceState
+        if (hashMode !== 'none') {
+          setHashWithoutReload(result.chain, canonicalTarget, 'replace');
+        }
 
         const matchedPreset = PRESET_INCIDENTS.find((p) => p.id === result.id);
         recordHistoryVisit(
@@ -349,109 +487,91 @@ export function App() {
             volumeUSD: result.totalStolenUSD,
             visitedAt: new Date().toTimeString().slice(0, 5),
           },
-          !opts?.skipNavStackPush
+          opts?.stackAction ?? 'push'
         );
-
-        const mode = opts?.historyMode ?? 'push';
-        if (mode !== 'none') {
-          const nextUrl = buildSharePath(result.chain, canonicalTarget);
-          if (window.location.pathname + window.location.search !== nextUrl) {
-            if (mode === 'replace') {
-              window.history.replaceState(null, '', nextUrl);
-            } else {
-              window.history.pushState(null, '', nextUrl);
-            }
-          }
-        }
+        setStatusAnnouncement(`${result.protocolName} 데이터 로딩 완료`);
       } catch (err) {
+        if (reqId !== latestReqIdRef.current) return;
         const message =
           err instanceof Error ? err.message : '온체인 데이터 조회 중 오류가 발생했습니다.';
         setErrorMsg(message);
+        setStatusAnnouncement(`오류 발생: ${message}`);
       } finally {
-        setIsLoading(false);
+        if (reqId === latestReqIdRef.current) {
+          setIsLoading(false);
+        }
       }
     },
-    [etherscanKey, recordHistoryVisit]
+    [etherscanKey, recordHistoryVisit, setHashWithoutReload]
   );
 
-  // Auto-run trace when page opens via URL path/query + handle browser Back/Forward!
+  // Initial URL / Hash load + Hashchange / Popstate listener (Zero page reload!)
   const didInitUrlRef = useRef<boolean>(false);
   useEffect(() => {
     if (!didInitUrlRef.current) {
       didInitUrlRef.current = true;
-      const route = parseLocationRoute(window.location.pathname, window.location.search);
+      const route = parseLocationRoute(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
       if (route.target) {
         queueMicrotask(() => {
           void executeTrace(route.chain ?? 'ethereum', route.target!, {
             autoDetectChain: !route.explicitChain,
-            historyMode: 'replace',
+            // Convert legacy /0x... pathname to clean /#/0x... hash URL without reloading!
+            hashMode: 'replace',
+            stackAction: 'update_current',
           });
         });
       }
     }
 
-    const onPopState = () => {
-      const route = parseLocationRoute(window.location.pathname, window.location.search);
+    const syncFromBrowserUrl = () => {
+      if (suppressHashEventRef.current) return;
+      const route = parseLocationRoute(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash
+      );
       if (route.target) {
+        const cleanL = route.target.toLowerCase();
+        setNavState((prev) => {
+          const matchIdx = prev.stack.findIndex(
+            (x) =>
+              x.target.toLowerCase() === cleanL &&
+              (!route.chain || x.chain === route.chain)
+          );
+          return matchIdx >= 0 ? { ...prev, cursor: matchIdx } : prev;
+        });
         void executeTrace(route.chain ?? 'ethereum', route.target, {
           autoDetectChain: !route.explicitChain,
-          historyMode: 'none',
-          skipNavStackPush: true,
+          hashMode: route.fromLegacyPath ? 'replace' : 'none',
+          stackAction: 'none',
         });
-      } else {
-        const def = structuredClone(PRESET_INCIDENTS[0]);
-        setSelectedChain(def.chain);
-        setWalletInput(def.targetAddress);
-        setTraceData(def);
-        setLogs(def.logs);
       }
     };
 
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', syncFromBrowserUrl);
+    window.addEventListener('popstate', syncFromBrowserUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncFromBrowserUrl);
+      window.removeEventListener('popstate', syncFromBrowserUrl);
+    };
   }, [executeTrace]);
 
-  const applyHistoryItem = useCallback(
-    (item: TraceHistoryItem, pushStack: boolean) => {
-      // Close popover if open
-      const popEl = historyPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null;
-      if (popEl && typeof popEl.hidePopover === 'function') {
-        try {
-          popEl.hidePopover();
-        } catch {
-          // ignore if already closed
-        }
+  const closeHistoryPopover = () => {
+    const popEl = historyPopoverRef.current as
+      | (HTMLDivElement & { hidePopover?: () => void })
+      | null;
+    if (popEl && typeof popEl.hidePopover === 'function') {
+      try {
+        popEl.hidePopover();
+      } catch {
+        // ignore
       }
-
-      if (item.presetId) {
-        const preset = PRESET_INCIDENTS.find((p) => p.id === item.presetId);
-        if (preset) {
-          setErrorMsg(null);
-          const cloned = structuredClone(preset);
-          setSelectedChain(cloned.chain);
-          setWalletInput(item.target);
-          setLiveBlock(0);
-          setTraceData(cloned);
-          setLogs(cloned.logs);
-          window.history.pushState(null, '', buildSharePath(cloned.chain, item.target));
-          if (pushStack) {
-            recordHistoryVisit(
-              { ...item, visitedAt: new Date().toTimeString().slice(0, 5) },
-              true
-            );
-          }
-          return;
-        }
-      }
-
-      void executeTrace(item.chain, item.target, {
-        forceLiveFetch: false,
-        historyMode: 'push',
-        skipNavStackPush: !pushStack,
-      });
-    },
-    [executeTrace, recordHistoryVisit]
-  );
+    }
+  };
 
   const canGoBack = navCursor > 0;
   const canGoForward = navCursor >= 0 && navCursor < navStack.length - 1;
@@ -462,7 +582,11 @@ export function App() {
     const targetItem = navStack[prevIdx];
     if (!targetItem) return;
     setNavState((prev) => ({ ...prev, cursor: prevIdx }));
-    applyHistoryItem(targetItem, false);
+    void executeTrace(targetItem.chain, targetItem.target, {
+      forceLiveFetch: false,
+      hashMode: 'push',
+      stackAction: 'none',
+    });
   };
 
   const handleGoForward = () => {
@@ -471,7 +595,20 @@ export function App() {
     const targetItem = navStack[nextIdx];
     if (!targetItem) return;
     setNavState((prev) => ({ ...prev, cursor: nextIdx }));
-    applyHistoryItem(targetItem, false);
+    void executeTrace(targetItem.chain, targetItem.target, {
+      forceLiveFetch: false,
+      hashMode: 'push',
+      stackAction: 'none',
+    });
+  };
+
+  const handleSelectHistoryItem = (item: TraceHistoryItem) => {
+    closeHistoryPopover();
+    void executeTrace(item.chain, item.target, {
+      forceLiveFetch: false,
+      hashMode: 'push',
+      stackAction: 'push',
+    });
   };
 
   const handleClearRecentHistory = () => {
@@ -488,32 +625,16 @@ export function App() {
   const handleLoadPreset = (presetId: string) => {
     const found = PRESET_INCIDENTS.find((p) => p.id === presetId);
     if (!found) return;
-    setErrorMsg(null);
-    const cloned = structuredClone(found);
-    setSelectedChain(cloned.chain);
-    setWalletInput(cloned.targetAddress);
-    setLiveBlock(0);
-    setTraceData(cloned);
-    setLogs(cloned.logs);
-    window.history.pushState(null, '', buildSharePath(cloned.chain, cloned.targetAddress));
-    recordHistoryVisit(
-      {
-        key: `${cloned.chain}:${cloned.targetAddress.toLowerCase()}`,
-        chain: cloned.chain,
-        target: cloned.targetAddress,
-        label: cloned.protocolName,
-        kind: 'address',
-        presetId: cloned.id,
-        volumeUSD: cloned.totalStolenUSD,
-        visitedAt: new Date().toTimeString().slice(0, 5),
-      },
-      true
-    );
+    void executeTrace(found.chain, found.targetAddress, {
+      forceLiveFetch: false,
+      hashMode: 'push',
+      stackAction: 'push',
+    });
   };
 
   const handleCopyShareLink = async () => {
     const currentTarget = walletInput.trim() || traceData.targetAddress;
-    const shareUrl = `${window.location.origin}/${currentTarget}?chain=${selectedChain}`;
+    const shareUrl = `${window.location.origin}${buildSharePath(selectedChain, currentTarget)}`;
     await navigator.clipboard.writeText(shareUrl);
     setCopiedLink(true);
     window.setTimeout(() => setCopiedLink(false), 1800);
@@ -573,9 +694,20 @@ export function App() {
     if (cmd === 'trace') {
       const addrPart = parts.find((p) => p.startsWith('0x') || p.length > 30);
       const chainPart = parts.find((p) =>
-        ['eth', 'ethereum', 'arb', 'arbitrum', 'base', 'op', 'optimism', 'bsc', 'polygon', 'avax', 'solana', 'sol'].includes(
-          p.toLowerCase()
-        )
+        [
+          'eth',
+          'ethereum',
+          'arb',
+          'arbitrum',
+          'base',
+          'op',
+          'optimism',
+          'bsc',
+          'polygon',
+          'avax',
+          'solana',
+          'sol',
+        ].includes(p.toLowerCase())
       );
       const mapChain: Record<string, ChainId> = {
         eth: 'ethereum',
@@ -591,7 +723,9 @@ export function App() {
         sol: 'solana',
         solana: 'solana',
       };
-      const nextChain = chainPart ? mapChain[chainPart.toLowerCase()] ?? selectedChain : selectedChain;
+      const nextChain = chainPart
+        ? mapChain[chainPart.toLowerCase()] ?? selectedChain
+        : selectedChain;
       if (addrPart) {
         void executeTrace(nextChain, addrPart, {
           forceLiveFetch: parts.includes('--live'),
@@ -620,8 +754,9 @@ export function App() {
   };
 
   const inputKind = classifyInputKind(walletInput);
-  const inputBadgeText =
-    inputKind === 'evm_tx' || inputKind === 'solana_tx'
+  const inputBadgeText = isLoading
+    ? 'SCANNING ON-CHAIN...'
+    : inputKind === 'evm_tx' || inputKind === 'solana_tx'
       ? `TX HASH · ${traceData.nodes.length} 연관 주소`
       : inputKind === 'evm_address' || inputKind === 'solana_address'
         ? `ADDRESS · ${traceData.nodes.length} 노드`
@@ -638,6 +773,11 @@ export function App() {
 
   return (
     <div className="app-shell">
+      {/* Screen-reader polite status region */}
+      <div className="sr-only" role="status" aria-live="polite">
+        {statusAnnouncement}
+      </div>
+
       {/* Terminal Window Top Chrome */}
       <header className="window-chrome">
         <div className="chrome-left">
@@ -656,7 +796,7 @@ export function App() {
               onClick={handleGoBack}
               title={
                 canGoBack
-                  ? `이전 내역으로 뒤로가기 (${navStack[navCursor - 1]?.label})`
+                  ? `이전 내역으로 뒤로가기: ${navStack[navCursor - 1]?.label}`
                   : '이전 조회 내역 없음'
               }
             >
@@ -671,7 +811,7 @@ export function App() {
               onClick={handleGoForward}
               title={
                 canGoForward
-                  ? `다음 내역으로 앞으로가기 (${navStack[navCursor + 1]?.label})`
+                  ? `다음 내역으로 앞으로가기: ${navStack[navCursor + 1]?.label}`
                   : '다음 조회 내역 없음'
               }
             >
@@ -681,7 +821,9 @@ export function App() {
 
             <button
               type="button"
-              {...({ popovertarget: 'recent-history-popover' } as React.ButtonHTMLAttributes<HTMLButtonElement>)}
+              {...({
+                popovertarget: 'recent-history-popover',
+              } as React.ButtonHTMLAttributes<HTMLButtonElement>)}
               className="nav-history-trigger"
               title="최근 추적한 지갑 및 트랜잭션 내역 보기"
             >
@@ -715,7 +857,7 @@ export function App() {
                       key={item.key}
                       type="button"
                       className={`hp-item ${isCurrent ? 'is-active' : ''}`}
-                      onClick={() => applyHistoryItem(item, true)}
+                      onClick={() => handleSelectHistoryItem(item)}
                     >
                       <div className="hp-item-top">
                         <span className="hp-chain">{CHAINS[item.chain].shortName}</span>
@@ -727,7 +869,7 @@ export function App() {
                       </div>
                       <div className="hp-item-sub">
                         <code>{shortenAddr(item.target, 7)}</code>
-                        <span>{isCurrent ? '● 현재 보고 있음' : item.visitedAt}</span>
+                        <span>{isCurrent ? '● 현재 선택됨' : item.visitedAt}</span>
                       </div>
                     </button>
                   );
@@ -747,15 +889,15 @@ export function App() {
             type="button"
             className="chrome-icon-btn"
             onClick={handleCopyShareLink}
-            title="현재 지갑 또는 트랜잭션 해시 직링크 복사 (https://trace.mystar777.xyz/...)"
+            title="현재 지갑 또는 트랜잭션 해시 직링크 복사 (https://trace.mystar777.xyz/#/...)"
           >
             {copiedLink ? <Check size={13} className="text-emerald" /> : <Link2 size={13} />}
-            <span>{copiedLink ? '직링크 복사됨' : '직링크 복사'}</span>
+            <span>{copiedLink ? '해시링크 복사됨' : '직링크 복사'}</span>
           </button>
 
           <span className="live-rpc-badge">
             <span className="status-dot dot-emerald" />
-            {CHAINS[traceData.chain].shortName}{' '}
+            {CHAINS[selectedChain].shortName}{' '}
             {liveBlock > 0 ? `#${liveBlock.toLocaleString()}` : 'RPC READY'}
           </span>
 
@@ -770,6 +912,16 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {/* Top Indeterminate Progress Strip During Any Trace / Navigation */}
+      {isLoading && (
+        <div className="top-scan-strip">
+          <progress
+            aria-label="온체인 자금 흐름 스캔 진행 중"
+            className="tactical-progress-bar top-strip-bar"
+          />
+        </div>
+      )}
 
       {/* Chain + Attacker Wallet / Transaction Hash Input Command Bar */}
       <section className="command-search-bar" aria-label="체인 및 지갑·트랜잭션 해시 추적 입력">
@@ -791,9 +943,7 @@ export function App() {
               value={selectedChain}
               onChange={(e) => setSelectedChain(e.target.value as ChainId)}
             >
-              <button type="button">
-                {React.createElement('selectedcontent')}
-              </button>
+              <button type="button">{React.createElement('selectedcontent')}</button>
               {Object.values(CHAINS).map((c) => (
                 <option key={c.id} value={c.id}>
                   [{c.shortName}] {c.name}
@@ -814,19 +964,25 @@ export function App() {
               value={walletInput}
               onChange={(e) => setWalletInput(e.target.value)}
               placeholder="지갑 주소(0x... / SOL) 또는 트랜잭션 해시(0x64자리 / SOL Signature) 입력..."
-              className="wallet-input"
+              className={`wallet-input ${isLoading ? 'is-scanning' : ''}`}
               spellCheck={false}
             />
             <span
-              className={`datasource-tag ${inputKind === 'evm_tx' || inputKind === 'solana_tx' ? 'is-tx-badge' : ''}`}
+              className={`datasource-tag ${
+                isLoading
+                  ? 'is-scanning-badge'
+                  : inputKind === 'evm_tx' || inputKind === 'solana_tx'
+                    ? 'is-tx-badge'
+                    : ''
+              }`}
             >
               {inputBadgeText}
             </span>
           </div>
 
           <button type="submit" className="trace-submit-btn" disabled={isLoading}>
-            <Compass size={15} />
-            <span>{isLoading ? '추적 분석 중...' : '자금 흐름 추적'}</span>
+            <Compass size={15} className={isLoading ? 'spin' : ''} />
+            <span>{isLoading ? '온체인 스캔 중...' : '자금 흐름 추적'}</span>
           </button>
 
           <button
@@ -836,14 +992,14 @@ export function App() {
             onClick={() =>
               void executeTrace(selectedChain, walletInput, { forceLiveFetch: true })
             }
-            title="프리셋 대신 현재 시점의 실제 블록체인 트랜잭션 영수증/지갑 데이터를 직접 조회합니다"
+            title="캐시나 프리셋 대신 현재 시점의 실제 블록체인 데이터를 새로 조회합니다"
           >
             <RefreshCw size={14} className={isLoading ? 'spin' : ''} />
             <span>실시간 온체인 조회</span>
           </button>
         </form>
 
-        {/* Quick Real-World Exploit Presets + Inline Recent Breadcrumb Pills */}
+        {/* Quick Real-World Exploit Presets */}
         <div className="preset-strip">
           <span className="preset-label">
             <Sparkles size={12} className="text-orange" /> 주요 해킹 사례:
@@ -851,7 +1007,10 @@ export function App() {
 
           <div className="preset-chips">
             {PRESET_INCIDENTS.map((p) => {
-              const isCurr = traceData.id === p.id;
+              const isCurr =
+                !isLoading &&
+                traceData.id === p.id &&
+                walletInput.toLowerCase() === p.targetAddress.toLowerCase();
               return (
                 <button
                   key={p.id}
@@ -877,7 +1036,7 @@ export function App() {
           </button>
         </div>
 
-        {/* Inline Recent Trail Strip (appears automatically once 2+ items visited!) */}
+        {/* Inline Recent Trail Strip */}
         {recentHistory.length > 1 && (
           <div className="recent-trail-bar" aria-label="최근 조회 바로가기">
             <span className="trail-label">
@@ -890,7 +1049,7 @@ export function App() {
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => applyHistoryItem(item, true)}
+                    onClick={() => handleSelectHistoryItem(item)}
                     className={`trail-chip ${isCurrent ? 'is-active' : ''}`}
                     title={`${item.label} (${item.target})`}
                   >
@@ -969,12 +1128,34 @@ export function App() {
 
       {/* Main Tactical Workspace */}
       <main className="workspace-grid">
-        <ForensicAdvisorSidebar
-          data={traceData}
-          pulseTick={pulseTick}
-          onOpenForensicsTab={() => setActiveTab('forensics')}
-        />
+        {/* Left Forensic AI Sidebar + Themed Loading Overlay */}
+        <div className="sidebar-stage-wrap">
+          <ForensicAdvisorSidebar
+            data={traceData}
+            pulseTick={pulseTick}
+            onOpenForensicsTab={() => setActiveTab('forensics')}
+          />
 
+          {isLoading && (
+            <div className="panel-loading-overlay overlay-violet" aria-hidden="true">
+              <div className="loading-hud-box hud-compact">
+                <progress
+                  aria-label="포렌식 분석 로딩 중"
+                  className="loading-spinner spinner-violet"
+                />
+                <div className="hud-tag text-violet">FORENSIC ENGINE SYNC</div>
+                <div className="hud-target">{loadingLabel}</div>
+                <progress
+                  aria-label="포렌식 스캔 진행 바"
+                  className="tactical-progress-bar bar-violet"
+                />
+                <div className="hud-phase">콜트레이스 및 취약점 패턴 분석 중...</div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Right Visualization Panels + Themed Loading Overlay */}
         <div className="panels-host">
           {/* TAB 1: DUAL LIVE VIEW */}
           <div
@@ -993,7 +1174,7 @@ export function App() {
                 </div>
                 <FlowTopologyCanvas
                   data={traceData}
-                  isSimulating={isSimulating}
+                  isSimulating={isSimulating && !isLoading}
                   pulseTick={pulseTick}
                   selectedNodeId={inspectedNode?.id}
                   onSelectNode={(n) => setInspectedNode(n)}
@@ -1009,7 +1190,7 @@ export function App() {
                 </div>
                 <BubbleClusterMap
                   data={traceData}
-                  isSimulating={isSimulating}
+                  isSimulating={isSimulating && !isLoading}
                   selectedNodeId={inspectedNode?.id}
                   onSelectNode={(n) => setInspectedNode(n)}
                   onExpandNode={handleExpandNode}
@@ -1040,7 +1221,7 @@ export function App() {
               </div>
               <FlowTopologyCanvas
                 data={traceData}
-                isSimulating={isSimulating}
+                isSimulating={isSimulating && !isLoading}
                 pulseTick={pulseTick}
                 selectedNodeId={inspectedNode?.id}
                 onSelectNode={(n) => setInspectedNode(n)}
@@ -1066,7 +1247,7 @@ export function App() {
               </div>
               <BubbleClusterMap
                 data={traceData}
-                isSimulating={isSimulating}
+                isSimulating={isSimulating && !isLoading}
                 selectedNodeId={inspectedNode?.id}
                 onSelectNode={(n) => setInspectedNode(n)}
                 onExpandNode={handleExpandNode}
@@ -1085,6 +1266,25 @@ export function App() {
           >
             <ExploitForensicsPanel data={traceData} />
           </div>
+
+          {/* Cyber-Forensic Loading Spinner & Progress HUD over Main Visualization Panels */}
+          {isLoading && (
+            <div className="panel-loading-overlay overlay-main" aria-hidden="true">
+              <div className="loading-hud-box">
+                <progress
+                  aria-label="온체인 자금 흐름 그래프 로딩 중"
+                  className="loading-spinner"
+                />
+                <div className="hud-tag text-orange">TRACE//OPS ON-CHAIN TELEMETRY</div>
+                <div className="hud-target">{loadingLabel}</div>
+                <progress
+                  aria-label="트랜잭션 및 클러스터 스캔 진행률"
+                  className="tactical-progress-bar"
+                />
+                <div className="hud-phase">{LOADING_PHASES[loadingPhaseIdx]}</div>
+              </div>
+            </div>
+          )}
         </div>
       </main>
 
