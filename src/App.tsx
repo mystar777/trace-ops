@@ -106,14 +106,15 @@ export function App() {
   );
 
   // Back / Forward session stack + persistent recent history
-  const [navStack, setNavStack] = useState<TraceHistoryItem[]>(() =>
-    initialRoute.target ? [] : [makeDefaultHistoryItem()]
+  const [navState, setNavState] = useState<{
+    stack: TraceHistoryItem[];
+    cursor: number;
+  }>(() =>
+    initialRoute.target
+      ? { stack: [], cursor: -1 }
+      : { stack: [makeDefaultHistoryItem()], cursor: 0 }
   );
-  const [navCursor, setNavCursor] = useState<number>(() =>
-    initialRoute.target ? -1 : 0
-  );
-  const navStateRef = useRef({ stack: navStack, cursor: navCursor });
-  navStateRef.current = { stack: navStack, cursor: navCursor };
+  const { stack: navStack, cursor: navCursor } = navState;
 
   const [recentHistory, setRecentHistory] = useState<TraceHistoryItem[]>(() =>
     loadSavedHistory()
@@ -189,18 +190,17 @@ export function App() {
       });
 
       if (pushToStack) {
-        const { stack, cursor } = navStateRef.current;
-        const currentTop = cursor >= 0 ? stack[cursor] : undefined;
-        if (currentTop && currentTop.key === entry.key) {
-          const replaced = [...stack];
-          replaced[cursor] = entry;
-          setNavStack(replaced);
-          return;
-        }
-        const truncated = stack.slice(0, cursor + 1);
-        const nextStack = [...truncated, entry].slice(-30);
-        setNavStack(nextStack);
-        setNavCursor(nextStack.length - 1);
+        setNavState((prev) => {
+          const currentTop = prev.cursor >= 0 ? prev.stack[prev.cursor] : undefined;
+          if (currentTop && currentTop.key === entry.key) {
+            const replaced = [...prev.stack];
+            replaced[prev.cursor] = entry;
+            return { stack: replaced, cursor: prev.cursor };
+          }
+          const truncated = prev.stack.slice(0, prev.cursor + 1);
+          const nextStack = [...truncated, entry].slice(-30);
+          return { stack: nextStack, cursor: nextStack.length - 1 };
+        });
       }
     },
     []
@@ -461,7 +461,7 @@ export function App() {
     const prevIdx = navCursor - 1;
     const targetItem = navStack[prevIdx];
     if (!targetItem) return;
-    setNavCursor(prevIdx);
+    setNavState((prev) => ({ ...prev, cursor: prevIdx }));
     applyHistoryItem(targetItem, false);
   };
 
@@ -470,15 +470,14 @@ export function App() {
     const nextIdx = navCursor + 1;
     const targetItem = navStack[nextIdx];
     if (!targetItem) return;
-    setNavCursor(nextIdx);
+    setNavState((prev) => ({ ...prev, cursor: nextIdx }));
     applyHistoryItem(targetItem, false);
   };
 
   const handleClearRecentHistory = () => {
     const cur = navStack[navCursor] ?? makeDefaultHistoryItem();
     setRecentHistory([cur]);
-    setNavStack([cur]);
-    setNavCursor(0);
+    setNavState({ stack: [cur], cursor: 0 });
     try {
       localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify([cur]));
     } catch {
