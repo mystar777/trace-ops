@@ -42,10 +42,14 @@ import type {
   IncidentTraceData,
   SessionLogEntry,
 } from './types/forensics';
+import {
+  loadBrowserApiKey,
+  maskApiKeyPreview,
+  saveBrowserApiKey,
+} from './utils/browserApiKeyStorage';
 
 type ViewTab = 'topology' | 'bubble' | 'dual' | 'forensics';
 
-const STORAGE_KEY_ETHERSCAN = 'traceops_etherscan_v2_key';
 const STORAGE_KEY_HISTORY = 'traceops_recent_history_v1';
 
 interface TraceHistoryItem {
@@ -196,13 +200,7 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const historyPopoverRef = useRef<HTMLDivElement | null>(null);
 
-  const [etherscanKey, setEtherscanKey] = useState<string>(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEY_ETHERSCAN) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const [etherscanKey, setEtherscanKey] = useState<string>(() => loadBrowserApiKey());
 
   // Panel refs for hidden="until-found" & beforematch sync
   const panelTopologyRef = useRef<HTMLDivElement | null>(null);
@@ -744,12 +742,44 @@ export function App() {
   };
 
   const handleSaveApiKey = (key: string) => {
-    setEtherscanKey(key);
-    try {
-      if (key) localStorage.setItem(STORAGE_KEY_ETHERSCAN, key);
-      else localStorage.removeItem(STORAGE_KEY_ETHERSCAN);
-    } catch {
-      // ignore storage restriction
+    const saved = saveBrowserApiKey(key);
+    setEtherscanKey(saved);
+    traceCacheRef.current.clear();
+
+    const uid = ++logSeqRef.current;
+    const nowStr = new Date().toTimeString().slice(0, 8);
+    if (saved) {
+      setStatusAnnouncement('개인 브라우저 쿠키에 Etherscan V2 API Key가 저장되었습니다.');
+      setLogs((prev) =>
+        [
+          {
+            id: `api-key-${uid}`,
+            time: nowStr,
+            actor: 'browser-cookie',
+            actorColor: 'emerald' as const,
+            message: `Saved Etherscan V2 API Key (${maskApiKeyPreview(saved)}) in personal browser cookie`,
+            metric: 'SameSite=Lax',
+            route: 'local-cookie',
+          },
+          ...prev,
+        ].slice(0, 25)
+      );
+    } else {
+      setStatusAnnouncement('개인 브라우저에서 저장된 Etherscan V2 API Key가 삭제되었습니다.');
+      setLogs((prev) =>
+        [
+          {
+            id: `api-key-clr-${uid}`,
+            time: nowStr,
+            actor: 'browser-cookie',
+            actorColor: 'slate' as const,
+            message: 'Cleared Etherscan V2 API Key from personal browser cookie & storage',
+            metric: 'public-rpc',
+            route: 'local-cookie',
+          },
+          ...prev,
+        ].slice(0, 25)
+      );
     }
   };
 
@@ -903,12 +933,17 @@ export function App() {
 
           <button
             type="button"
-            className="chrome-icon-btn"
+            className={`chrome-icon-btn ${etherscanKey ? 'has-saved-key' : ''}`}
             onClick={() => setSettingsOpen(true)}
-            title="RPC 및 멀티체인 API 설정"
+            title={
+              etherscanKey
+                ? `RPC 및 멀티체인 API 설정 (현재 브라우저 쿠키에 API Key 저장됨: ${maskApiKeyPreview(etherscanKey)})`
+                : 'RPC 및 멀티체인 API 설정'
+            }
           >
             <Settings size={13} />
             <span>API 설정</span>
+            {etherscanKey && <span className="status-dot dot-emerald" aria-hidden="true" />}
           </button>
         </div>
       </header>
@@ -1311,7 +1346,7 @@ export function App() {
       />
 
       <SettingsDialog
-        key={etherscanKey}
+        key={`${settingsOpen ? 'open' : 'closed'}-${etherscanKey}`}
         open={settingsOpen}
         etherscanKey={etherscanKey}
         onSaveKey={handleSaveApiKey}

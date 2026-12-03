@@ -1,8 +1,22 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Copy, Check, ExternalLink, GitBranchPlus, KeyRound, X } from 'lucide-react';
+import {
+  Copy,
+  Check,
+  Cookie,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  GitBranchPlus,
+  KeyRound,
+  MonitorSmartphone,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { CATEGORY_META, CHAINS } from '../data/knownEntities';
 import { formatUSD, shortenAddr } from '../services/onchainTracer';
 import type { FlowNode, IncidentTraceData } from '../types/forensics';
+import { maskApiKeyPreview } from '../utils/browserApiKeyStorage';
 
 function useDialogLightDismissFallback(dialogRef: React.RefObject<HTMLDialogElement | null>) {
   useEffect(() => {
@@ -275,6 +289,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [draft, setDraft] = useState(etherscanKey);
+  const [showKey, setShowKey] = useState(false);
 
   useDialogLightDismissFallback(dialogRef);
 
@@ -288,12 +303,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
   }, [open]);
 
+  const hasSavedKey = Boolean(etherscanKey.trim());
+
   return (
     <dialog
       ref={dialogRef}
       {...({ closedby: 'any' } as React.DialogHTMLAttributes<HTMLDialogElement>)}
       aria-labelledby="settings-dialog-title"
-      className="tactical-dialog tactical-dialog-sm"
+      className="tactical-dialog tactical-dialog-md"
       onClose={() => {
         if (dialogRef.current) dialogRef.current.returnValue = '';
         onClose();
@@ -304,7 +321,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           <div className="flex-row-gap">
             <KeyRound size={16} className="text-orange" />
             <h2 id="settings-dialog-title" className="dlg-title">
-              RPC & 멀티체인 API 설정
+              RPC &amp; 멀티체인 API 설정
             </h2>
           </div>
           <form method="dialog">
@@ -315,12 +332,30 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </div>
 
         <p className="dlg-desc">
-          Ethereum, Optimism, Avalanche, Solana는 <strong>별도 API 키 없이도</strong> Blockscout·Routescan·PublicNode
-          실시간 RPC/WebSocket으로 즉시 온체인 조회가 작동합니다. Arbitrum, Base, BSC, Polygon의 과거 아카이브 전체 내역까지
-          깊게 인덱싱하려면 선택적으로 Etherscan V2 API Key를 입력할 수 있습니다.
+          Ethereum, Optimism, Avalanche, Solana는 <strong>별도 API 키 없이도</strong>{' '}
+          Blockscout·Routescan·PublicNode 실시간 RPC/WebSocket으로 즉시 온체인 조회가 작동합니다.
+          Arbitrum, Base, BSC, Polygon의 과거 아카이브 전체 내역까지 깊게 인덱싱하려면 선택적으로
+          Etherscan V2 API Key를 입력할 수 있습니다.
         </p>
 
+        <div
+          className={`api-storage-status ${hasSavedKey ? 'is-saved' : 'is-empty'}`}
+          role="status"
+          aria-live="polite"
+        >
+          <ShieldCheck size={14} className={hasSavedKey ? 'text-emerald' : 'text-muted'} />
+          {hasSavedKey ? (
+            <span>
+              현재 개인 브라우저(쿠키)에 키 저장됨:{' '}
+              <code>{maskApiKeyPreview(etherscanKey)}</code>
+            </span>
+          ) : (
+            <span>현재 브라우저에 저장된 API Key 없음 · 기본 공개 RPC 모드 동작 중</span>
+          )}
+        </div>
+
         <form
+          aria-labelledby="settings-dialog-title"
           onSubmit={(e) => {
             e.preventDefault();
             onSaveKey(draft.trim());
@@ -328,23 +363,96 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           }}
           className="dlg-form"
         >
-          <label htmlFor="etherscan-v2-key">Etherscan V2 Multichain API Key (선택사항)</label>
-          <input
-            id="etherscan-v2-key"
-            type="password"
-            placeholder="예: YourEtherscanV2ApiKeyToken..."
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            autoFocus
-          />
+          <label htmlFor="etherscan-v2-key">
+            Etherscan V2 Multichain API Key (선택사항)
+          </label>
 
-          <div className="dlg-footer-actions">
-            <button type="button" className="bsd-btn bsd-btn-secondary" onClick={onClose}>
-              취소
+          <div className="api-key-input-group">
+            <input
+              id="etherscan-v2-key"
+              name="etherscan_v2_key"
+              type={showKey ? 'text' : 'password'}
+              placeholder="예: YourEtherscanV2ApiKeyToken..."
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              aria-describedby="etherscan-cookie-notice"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              enterKeyHint="done"
+              autoFocus
+            />
+            <button
+              type="button"
+              className="api-key-visibility-btn"
+              aria-pressed={showKey}
+              aria-label={showKey ? 'API Key 숨기기' : 'API Key 화면에 표시'}
+              aria-describedby="etherscan-toggle-warning"
+              onClick={() => setShowKey((prev) => !prev)}
+              title={showKey ? '숨기기' : '입력값 보기'}
+            >
+              {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+              <span>{showKey ? '숨김' : '보기'}</span>
             </button>
-            <button type="submit" className="bsd-btn bsd-btn-primary">
-              저장 및 적용
-            </button>
+            <span id="etherscan-toggle-warning" className="sr-only">
+              주의: 활성화하면 입력한 API Key가 화면에 평문으로 표시됩니다.
+            </span>
+          </div>
+
+          <aside
+            id="etherscan-cookie-notice"
+            className="browser-cookie-notice"
+            aria-label="개인 브라우저 저장 및 쿠키 사용 안내"
+          >
+            <div className="cookie-notice-title">
+              <Cookie size={14} className="text-cyan" />
+              <strong>개인 브라우저 저장 및 쿠키(Cookie) 사용 안내</strong>
+            </div>
+            <ul className="cookie-notice-list">
+              <li>
+                입력하신 API Key는 외부 서버로 전송·저장되지 않으며,{' '}
+                <strong>현재 접속 중인 개인 브라우저에만 저장되고 쿠키(Cookie) 및 로컬 스토리지를 사용</strong>
+                하여 설정을 유지합니다.
+              </li>
+              <li>
+                <MonitorSmartphone size={12} className="inline-notice-icon" /> 계정 간 서버 동기화를
+                하지 않으므로,{' '}
+                <strong>다른 디바이스(PC·모바일) 또는 다른 브라우저에서 접속할 경우 새로 입력</strong>
+                해야 할 수 있습니다.
+              </li>
+              <li>
+                브라우저의 쿠키·사이트 데이터를 삭제하거나 시크릿(프라이빗) 창을 닫으면 저장된 키도
+                함께 초기화됩니다.
+              </li>
+            </ul>
+          </aside>
+
+          <div className="dlg-footer-actions dlg-footer-between">
+            <div>
+              {(hasSavedKey || draft.trim().length > 0) && (
+                <button
+                  type="button"
+                  className="bsd-btn bsd-btn-danger-ghost"
+                  onClick={() => {
+                    setDraft('');
+                    onSaveKey('');
+                    onClose();
+                  }}
+                >
+                  <Trash2 size={13} />
+                  <span>브라우저 저장 키 삭제</span>
+                </button>
+              )}
+            </div>
+            <div className="dlg-footer-right">
+              <button type="button" className="bsd-btn bsd-btn-secondary" onClick={onClose}>
+                취소
+              </button>
+              <button type="submit" className="bsd-btn bsd-btn-primary">
+                개인 브라우저에 저장
+              </button>
+            </div>
           </div>
         </form>
       </div>
