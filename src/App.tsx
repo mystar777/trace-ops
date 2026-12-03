@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeft,
+  ArrowRight,
   Check,
   Compass,
+  History,
   Link2,
   Pause,
   Play,
@@ -11,6 +14,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import './App.css';
 import { BubbleClusterMap } from './components/BubbleClusterMap';
@@ -41,6 +45,46 @@ import type {
 type ViewTab = 'topology' | 'bubble' | 'dual' | 'forensics';
 
 const STORAGE_KEY_ETHERSCAN = 'traceops_etherscan_v2_key';
+const STORAGE_KEY_HISTORY = 'traceops_recent_history_v1';
+
+interface TraceHistoryItem {
+  key: string;
+  chain: ChainId;
+  target: string;
+  label: string;
+  kind: 'tx' | 'address';
+  presetId?: string;
+  volumeUSD: number;
+  visitedAt: string;
+}
+
+function makeDefaultHistoryItem(): TraceHistoryItem {
+  const p = PRESET_INCIDENTS[0];
+  return {
+    key: `${p.chain}:${p.targetAddress.toLowerCase()}`,
+    chain: p.chain,
+    target: p.targetAddress,
+    label: p.protocolName,
+    kind: 'address',
+    presetId: p.id,
+    volumeUSD: p.totalStolenUSD,
+    visitedAt: new Date().toTimeString().slice(0, 5),
+  };
+}
+
+function loadSavedHistory(): TraceHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_HISTORY);
+    if (!raw) return [makeDefaultHistoryItem()];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.slice(0, 15);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [makeDefaultHistoryItem()];
+}
 
 export function App() {
   const initialRoute = parseLocationRoute(
@@ -61,6 +105,20 @@ export function App() {
     structuredClone(PRESET_INCIDENTS[0].logs)
   );
 
+  // Back / Forward session stack + persistent recent history
+  const [navStack, setNavStack] = useState<TraceHistoryItem[]>(() =>
+    initialRoute.target ? [] : [makeDefaultHistoryItem()]
+  );
+  const [navCursor, setNavCursor] = useState<number>(() =>
+    initialRoute.target ? -1 : 0
+  );
+  const navStateRef = useRef({ stack: navStack, cursor: navCursor });
+  navStateRef.current = { stack: navStack, cursor: navCursor };
+
+  const [recentHistory, setRecentHistory] = useState<TraceHistoryItem[]>(() =>
+    loadSavedHistory()
+  );
+
   const [activeTab, setActiveTab] = useState<ViewTab>('dual');
   const [isLoading, setIsLoading] = useState<boolean>(Boolean(initialRoute.target));
   const [isExpanding, setIsExpanding] = useState<boolean>(false);
@@ -77,9 +135,11 @@ export function App() {
     'rpc-polling'
   );
 
-  // Dialog states
+  // Dialog & Popover refs
   const [inspectedNode, setInspectedNode] = useState<FlowNode | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const historyPopoverRef = useRef<HTMLDivElement | null>(null);
+
   const [etherscanKey, setEtherscanKey] = useState<string>(() => {
     try {
       return localStorage.getItem(STORAGE_KEY_ETHERSCAN) ?? '';
@@ -115,6 +175,36 @@ export function App() {
     }
     return () => cleanups.forEach((fn) => fn());
   }, [activeTab]);
+
+  const recordHistoryVisit = useCallback(
+    (entry: TraceHistoryItem, pushToStack: boolean) => {
+      setRecentHistory((prev) => {
+        const deduped = [entry, ...prev.filter((x) => x.key !== entry.key)].slice(0, 15);
+        try {
+          localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(deduped));
+        } catch {
+          // ignore
+        }
+        return deduped;
+      });
+
+      if (pushToStack) {
+        const { stack, cursor } = navStateRef.current;
+        const currentTop = cursor >= 0 ? stack[cursor] : undefined;
+        if (currentTop && currentTop.key === entry.key) {
+          const replaced = [...stack];
+          replaced[cursor] = entry;
+          setNavStack(replaced);
+          return;
+        }
+        const truncated = stack.slice(0, cursor + 1);
+        const nextStack = [...truncated, entry].slice(-30);
+        setNavStack(nextStack);
+        setNavCursor(nextStack.length - 1);
+      }
+    },
+    []
+  );
 
   // Ambient & Live Incident Replay Stream Ticker
   const tickRef = useRef<number>(0);
@@ -219,6 +309,7 @@ export function App() {
         forceLiveFetch?: boolean;
         autoDetectChain?: boolean;
         historyMode?: 'push' | 'replace' | 'none';
+        skipNavStackPush?: boolean;
       }
     ) => {
       const target = addressOrTxArg.trim();
@@ -239,9 +330,27 @@ export function App() {
         setLiveBlock(0);
         setSelectedChain(result.chain);
 
-        // Preserve Tx Hash in input & URL if user searched a Tx Hash; otherwise normalized address
         const canonicalTarget = isTxInput ? target : result.targetAddress;
         setWalletInput(canonicalTarget);
+
+        const matchedPreset = PRESET_INCIDENTS.find((p) => p.id === result.id);
+        recordHistoryVisit(
+          {
+            key: `${result.chain}:${canonicalTarget.toLowerCase()}`,
+            chain: result.chain,
+            target: canonicalTarget,
+            label: matchedPreset
+              ? matchedPreset.protocolName
+              : isTxInput
+                ? `Tx ${shortenAddr(canonicalTarget, 4)}`
+                : result.nodes[0]?.label || shortenAddr(canonicalTarget, 4),
+            kind: isTxInput ? 'tx' : 'address',
+            presetId: matchedPreset?.id,
+            volumeUSD: result.totalStolenUSD,
+            visitedAt: new Date().toTimeString().slice(0, 5),
+          },
+          !opts?.skipNavStackPush
+        );
 
         const mode = opts?.historyMode ?? 'push';
         if (mode !== 'none') {
@@ -262,10 +371,10 @@ export function App() {
         setIsLoading(false);
       }
     },
-    [etherscanKey]
+    [etherscanKey, recordHistoryVisit]
   );
 
-  // Auto-run trace when page opens via URL path/query (e.g. /0xHASH or /0xADDRESS) + handle Back/Forward!
+  // Auto-run trace when page opens via URL path/query + handle browser Back/Forward!
   const didInitUrlRef = useRef<boolean>(false);
   useEffect(() => {
     if (!didInitUrlRef.current) {
@@ -284,9 +393,10 @@ export function App() {
     const onPopState = () => {
       const route = parseLocationRoute(window.location.pathname, window.location.search);
       if (route.target) {
-        executeTrace(route.chain ?? 'ethereum', route.target, {
+        void executeTrace(route.chain ?? 'ethereum', route.target, {
           autoDetectChain: !route.explicitChain,
           historyMode: 'none',
+          skipNavStackPush: true,
         });
       } else {
         const def = structuredClone(PRESET_INCIDENTS[0]);
@@ -301,6 +411,81 @@ export function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, [executeTrace]);
 
+  const applyHistoryItem = useCallback(
+    (item: TraceHistoryItem, pushStack: boolean) => {
+      // Close popover if open
+      const popEl = historyPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null;
+      if (popEl && typeof popEl.hidePopover === 'function') {
+        try {
+          popEl.hidePopover();
+        } catch {
+          // ignore if already closed
+        }
+      }
+
+      if (item.presetId) {
+        const preset = PRESET_INCIDENTS.find((p) => p.id === item.presetId);
+        if (preset) {
+          setErrorMsg(null);
+          const cloned = structuredClone(preset);
+          setSelectedChain(cloned.chain);
+          setWalletInput(item.target);
+          setLiveBlock(0);
+          setTraceData(cloned);
+          setLogs(cloned.logs);
+          window.history.pushState(null, '', buildSharePath(cloned.chain, item.target));
+          if (pushStack) {
+            recordHistoryVisit(
+              { ...item, visitedAt: new Date().toTimeString().slice(0, 5) },
+              true
+            );
+          }
+          return;
+        }
+      }
+
+      void executeTrace(item.chain, item.target, {
+        forceLiveFetch: false,
+        historyMode: 'push',
+        skipNavStackPush: !pushStack,
+      });
+    },
+    [executeTrace, recordHistoryVisit]
+  );
+
+  const canGoBack = navCursor > 0;
+  const canGoForward = navCursor >= 0 && navCursor < navStack.length - 1;
+
+  const handleGoBack = () => {
+    if (!canGoBack) return;
+    const prevIdx = navCursor - 1;
+    const targetItem = navStack[prevIdx];
+    if (!targetItem) return;
+    setNavCursor(prevIdx);
+    applyHistoryItem(targetItem, false);
+  };
+
+  const handleGoForward = () => {
+    if (!canGoForward) return;
+    const nextIdx = navCursor + 1;
+    const targetItem = navStack[nextIdx];
+    if (!targetItem) return;
+    setNavCursor(nextIdx);
+    applyHistoryItem(targetItem, false);
+  };
+
+  const handleClearRecentHistory = () => {
+    const cur = navStack[navCursor] ?? makeDefaultHistoryItem();
+    setRecentHistory([cur]);
+    setNavStack([cur]);
+    setNavCursor(0);
+    try {
+      localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify([cur]));
+    } catch {
+      // ignore
+    }
+  };
+
   const handleLoadPreset = (presetId: string) => {
     const found = PRESET_INCIDENTS.find((p) => p.id === presetId);
     if (!found) return;
@@ -312,6 +497,19 @@ export function App() {
     setTraceData(cloned);
     setLogs(cloned.logs);
     window.history.pushState(null, '', buildSharePath(cloned.chain, cloned.targetAddress));
+    recordHistoryVisit(
+      {
+        key: `${cloned.chain}:${cloned.targetAddress.toLowerCase()}`,
+        chain: cloned.chain,
+        target: cloned.targetAddress,
+        label: cloned.protocolName,
+        kind: 'address',
+        presetId: cloned.id,
+        volumeUSD: cloned.totalStolenUSD,
+        visitedAt: new Date().toTimeString().slice(0, 5),
+      },
+      true
+    );
   };
 
   const handleCopyShareLink = async () => {
@@ -337,6 +535,14 @@ export function App() {
     const parts = raw.trim().split(/\s+/);
     const cmd = parts[0]?.toLowerCase();
 
+    if (cmd === 'back') {
+      handleGoBack();
+      return;
+    }
+    if (cmd === 'forward') {
+      handleGoForward();
+      return;
+    }
     if (cmd === 'replay' || cmd === 'live') {
       setIsSimulating((v) => !v);
       return;
@@ -388,7 +594,7 @@ export function App() {
       };
       const nextChain = chainPart ? mapChain[chainPart.toLowerCase()] ?? selectedChain : selectedChain;
       if (addrPart) {
-        executeTrace(nextChain, addrPart, {
+        void executeTrace(nextChain, addrPart, {
           forceLiveFetch: parts.includes('--live'),
           autoDetectChain: !chainPart,
         });
@@ -397,7 +603,7 @@ export function App() {
     }
 
     if (raw.startsWith('0x') || raw.length >= 32) {
-      executeTrace(selectedChain, raw.trim(), {
+      void executeTrace(selectedChain, raw.trim(), {
         forceLiveFetch: true,
         autoDetectChain: true,
       });
@@ -422,6 +628,8 @@ export function App() {
         ? `ADDRESS · ${traceData.nodes.length} 노드`
         : traceData.dataSourceLabel;
 
+  const activeHistoryKey = `${selectedChain}:${walletInput.trim().toLowerCase()}`;
+
   const tabsList: { id: ViewTab; label: string }[] = [
     { id: 'dual', label: 'DUAL LIVE (흐름도 + 버블맵)' },
     { id: 'topology', label: 'FLOW TOPOLOGY (애니메이션 흐름도)' },
@@ -433,10 +641,101 @@ export function App() {
     <div className="app-shell">
       {/* Terminal Window Top Chrome */}
       <header className="window-chrome">
-        <div className="chrome-dots" aria-hidden="true">
-          <span />
-          <span />
-          <span />
+        <div className="chrome-left">
+          <div className="chrome-dots" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </div>
+
+          {/* Back / Forward & Recent History Popover Controls */}
+          <div className="nav-history-controls" role="group" aria-label="조회 내역 이동">
+            <button
+              type="button"
+              className="nav-step-btn"
+              disabled={!canGoBack}
+              onClick={handleGoBack}
+              title={
+                canGoBack
+                  ? `이전 내역으로 뒤로가기 (${navStack[navCursor - 1]?.label})`
+                  : '이전 조회 내역 없음'
+              }
+            >
+              <ArrowLeft size={13} />
+              <span>뒤로</span>
+            </button>
+
+            <button
+              type="button"
+              className="nav-step-btn"
+              disabled={!canGoForward}
+              onClick={handleGoForward}
+              title={
+                canGoForward
+                  ? `다음 내역으로 앞으로가기 (${navStack[navCursor + 1]?.label})`
+                  : '다음 조회 내역 없음'
+              }
+            >
+              <span>앞으로</span>
+              <ArrowRight size={13} />
+            </button>
+
+            <button
+              type="button"
+              {...({ popovertarget: 'recent-history-popover' } as React.ButtonHTMLAttributes<HTMLButtonElement>)}
+              className="nav-history-trigger"
+              title="최근 추적한 지갑 및 트랜잭션 내역 보기"
+            >
+              <History size={13} className="text-cyan" />
+              <span>최근 내역 ({recentHistory.length})</span>
+            </button>
+
+            <div
+              ref={historyPopoverRef}
+              id="recent-history-popover"
+              {...({ popover: 'auto' } as React.HTMLAttributes<HTMLDivElement>)}
+              className="history-popover-panel"
+            >
+              <div className="hp-header">
+                <span>최근 조회 히스토리 ({recentHistory.length})</span>
+                <button
+                  type="button"
+                  className="hp-clear-btn"
+                  onClick={handleClearRecentHistory}
+                >
+                  <Trash2 size={12} />
+                  <span>비우기</span>
+                </button>
+              </div>
+
+              <div className="hp-list">
+                {recentHistory.map((item) => {
+                  const isCurrent = item.key === activeHistoryKey;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      className={`hp-item ${isCurrent ? 'is-active' : ''}`}
+                      onClick={() => applyHistoryItem(item, true)}
+                    >
+                      <div className="hp-item-top">
+                        <span className="hp-chain">{CHAINS[item.chain].shortName}</span>
+                        <span className={`hp-kind kind-${item.kind}`}>
+                          {item.kind === 'tx' ? 'TX' : 'ADDR'}
+                        </span>
+                        <strong className="hp-label">{item.label}</strong>
+                        <span className="hp-vol">{formatUSD(item.volumeUSD)}</span>
+                      </div>
+                      <div className="hp-item-sub">
+                        <code>{shortenAddr(item.target, 7)}</code>
+                        <span>{isCurrent ? '● 현재 보고 있음' : item.visitedAt}</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         </div>
 
         <div className="chrome-title">
@@ -479,7 +778,7 @@ export function App() {
           className="trace-input-form"
           onSubmit={(e) => {
             e.preventDefault();
-            executeTrace(selectedChain, walletInput, { forceLiveFetch: false });
+            void executeTrace(selectedChain, walletInput, { forceLiveFetch: false });
           }}
         >
           <div className="field-group">
@@ -536,7 +835,7 @@ export function App() {
             className="live-fetch-btn"
             disabled={isLoading}
             onClick={() =>
-              executeTrace(selectedChain, walletInput, { forceLiveFetch: true })
+              void executeTrace(selectedChain, walletInput, { forceLiveFetch: true })
             }
             title="프리셋 대신 현재 시점의 실제 블록체인 트랜잭션 영수증/지갑 데이터를 직접 조회합니다"
           >
@@ -545,10 +844,10 @@ export function App() {
           </button>
         </form>
 
-        {/* Quick Real-World Exploit Presets + Live Stream Toggle */}
+        {/* Quick Real-World Exploit Presets + Inline Recent Breadcrumb Pills */}
         <div className="preset-strip">
           <span className="preset-label">
-            <Sparkles size={12} className="text-orange" /> 주요 해킹 사례 즉시 분석:
+            <Sparkles size={12} className="text-orange" /> 주요 해킹 사례:
           </span>
 
           <div className="preset-chips">
@@ -578,6 +877,33 @@ export function App() {
             <span>{isSimulating ? '실시간 스트림 가동중' : '스트림 일시정지됨'}</span>
           </button>
         </div>
+
+        {/* Inline Recent Trail Strip (appears automatically once 2+ items visited!) */}
+        {recentHistory.length > 1 && (
+          <div className="recent-trail-bar" aria-label="최근 조회 바로가기">
+            <span className="trail-label">
+              <History size={11} className="text-cyan" /> 이전 조회 내역:
+            </span>
+            <div className="trail-chips">
+              {recentHistory.slice(0, 6).map((item) => {
+                const isCurrent = item.key === activeHistoryKey;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => applyHistoryItem(item, true)}
+                    className={`trail-chip ${isCurrent ? 'is-active' : ''}`}
+                    title={`${item.label} (${item.target})`}
+                  >
+                    <span className="trail-chain">{CHAINS[item.chain].shortName}</span>
+                    <span className="trail-kind">{item.kind === 'tx' ? 'TX' : 'ADDR'}</span>
+                    <span>{shortenAddr(item.target, 4)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="error-banner" role="alert">
@@ -664,7 +990,7 @@ export function App() {
                   <span>
                     <Activity size={13} className="text-orange" /> ANIMATED FLOW TOPOLOGY
                   </span>
-                  <span className="viz-card-sub">클릭하여 노드 상세 검사</span>
+                  <span className="viz-card-sub">자금량 비례 속도·Dot 크기 · 클릭 상세</span>
                 </div>
                 <FlowTopologyCanvas
                   data={traceData}
@@ -680,7 +1006,7 @@ export function App() {
                   <span>
                     <Radar size={13} className="text-cyan" /> INTERACTIVE BUBBLE CLUSTER MAP
                   </span>
-                  <span className="viz-card-sub">볼륨 비례 클러스터 · 2차 홉 확장</span>
+                  <span className="viz-card-sub">볼륨 비례 버블·속도 · 2차 홉 확장</span>
                 </div>
                 <BubbleClusterMap
                   data={traceData}
@@ -781,7 +1107,7 @@ export function App() {
         onClose={() => setInspectedNode(null)}
         onExpandNode={handleExpandNode}
         onPivotTarget={(addrOrTx) =>
-          executeTrace(selectedChain, addrOrTx, { forceLiveFetch: true })
+          void executeTrace(selectedChain, addrOrTx, { forceLiveFetch: true })
         }
       />
 

@@ -20,9 +20,16 @@ interface WireTrack {
   id: string;
   points: Point[];
   color: string;
+  flowUSD: number;
   speed: number;
+  dotRadius: number;
+  glowRadius: number;
+  lineWidth: number;
   particleCount: number;
+  label?: string;
+  labelPoint?: Point;
   dashed?: boolean;
+  isActive: boolean;
 }
 
 function pointAtProgress(pts: Point[], progress: number): Point {
@@ -40,7 +47,7 @@ function pointAtProgress(pts: Point[], progress: number): Point {
   }
   if (total <= 0) return pts[0];
 
-  const targetDist = ((progress % 1) + 1) % 1 * total;
+  const targetDist = (((progress % 1) + 1) % 1) * total;
   let acc = 0;
   for (let i = 0; i < segLengths.length; i++) {
     const seg = segLengths[i];
@@ -56,6 +63,30 @@ function pointAtProgress(pts: Point[], progress: number): Point {
   return pts[pts.length - 1];
 }
 
+function scaleFlowPhysics(flowUSD: number, maxFlowUSD: number) {
+  if (flowUSD <= 0 || maxFlowUSD <= 0) {
+    return {
+      isActive: false,
+      speed: 0,
+      dotRadius: 0,
+      glowRadius: 0,
+      lineWidth: 1,
+      particleCount: 0,
+    };
+  }
+  const ratio = Math.max(0.015, Math.min(1, flowUSD / maxFlowUSD));
+  // Perceptual power curve: strong visual separation between dust ($100) and whale ($100M+) flows
+  const weight = Math.pow(ratio, 0.42);
+  return {
+    isActive: true,
+    speed: 0.13 + weight * 0.66, // 0.13x slow trickle -> 0.79x rapid surge
+    dotRadius: 1.5 + weight * 4.7, // 1.5px tiny dot -> 6.2px large orb
+    glowRadius: 4.5 + weight * 13.5, // 4.5px -> 18px halo
+    lineWidth: 1.0 + weight * 2.7, // 1.0px -> 3.7px conduit
+    particleCount: Math.max(1, Math.round(1 + weight * 4)), // 1 -> 5 particles
+  };
+}
+
 export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
   data,
   isSimulating,
@@ -67,32 +98,31 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 860, h: 610 });
 
-  // Derive representative nodes for each tactical tier of the flow topology
-  const topologyNodes = useMemo(() => {
+  // Derive real nodes & genuine directed flow amounts strictly from data.nodes + data.edges!
+  const topologyModel = useMemo(() => {
     const attacker =
       data.nodes.find((n) => n.category === 'attacker') ||
       data.nodes.find((n) => n.category === 'exploit_contract') ||
       data.nodes[0];
 
     const victim =
-      data.nodes.find((n) => n.category === 'victim') ||
+      data.nodes.find((n) => n.category === 'victim' && n.id !== attacker?.id) ||
       data.nodes.find((n) => n.hopDepth === 0 && n.id !== attacker?.id);
 
     const splitNode =
       data.nodes.find((n) => n.category === 'split_router') || attacker;
 
-    // Pick up to 3 distinct parallel hop cluster representatives (like search / grep / audit in the video!)
+    // Select real outbound/downstream hop nodes (excluding victim & primary attacker)
     const candidateHops = data.nodes.filter(
       (n) =>
         n.id !== attacker?.id &&
         n.id !== victim?.id &&
         n.id !== splitNode?.id &&
-        (n.hopDepth === 2 || n.hopDepth === 3 || ['dex', 'bridge', 'mixer', 'peel_wallet'].includes(n.category))
+        (n.inboundUSD > 0 || n.hopDepth >= 2)
     );
 
-    // Group or pick top 3 diverse categories
     const pickedHops: FlowNode[] = [];
-    const preferredCats = ['dex', 'bridge', 'mixer', 'peel_wallet'];
+    const preferredCats = ['dex', 'bridge', 'mixer', 'peel_wallet', 'exploit_contract'];
     for (const cat of preferredCats) {
       const match = candidateHops
         .filter((n) => n.category === cat && !pickedHops.some((p) => p.id === n.id))
@@ -101,49 +131,103 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
         pickedHops.push(match);
       }
     }
-    for (const extra of candidateHops.sort((a, b) => b.volumeUSD - a.volumeUSD)) {
+    for (const extra of [...candidateHops].sort((a, b) => b.volumeUSD - a.volumeUSD)) {
       if (pickedHops.length >= 3) break;
       if (!pickedHops.some((p) => p.id === extra.id)) pickedHops.push(extra);
     }
 
-    // Fallback if very sparse live wallet (e.g. brand new wallet with 0-1 txs)
-    while (pickedHops.length < 3 && attacker) {
-      const idx = pickedHops.length;
-      const fallbackLabels = ['DEX Liquidity Check', 'Bridge Monitor', 'Peel / Outbound Watch'];
-      const fallbackCats = ['dex', 'bridge', 'peel_wallet'] as const;
-      pickedHops.push({
-        id: `virtual-hop-${idx}`,
-        address: attacker.address,
-        label: fallbackLabels[idx],
-        sublabel: 'Awaiting Outbound Tx',
-        category: fallbackCats[idx],
-        chain: data.chain,
-        volumeUSD: 0,
-        balanceUSD: 0,
-        inboundUSD: 0,
-        outboundUSD: 0,
-        txCount: 0,
-        riskScore: 20,
-        hopDepth: 3,
-        clusterId: 'peel-cluster',
-        tags: ['WATCHING'],
-        status: 'dormant',
-      });
-    }
-
-    const sinkNode =
+    // Distinct sink / terminal exit node (only if another downstream node exists beyond pickedHops)
+    const sinkCandidate =
       data.nodes
         .filter(
           (n) =>
             n.id !== attacker?.id &&
+            n.id !== victim?.id &&
+            n.id !== splitNode?.id &&
             !pickedHops.some((p) => p.id === n.id) &&
-            (n.hopDepth >= 4 || n.category === 'cex' || n.category === 'mev_whitehat' || n.category === 'mixer')
+            (n.hopDepth >= 3 ||
+              n.category === 'cex' ||
+              n.category === 'mev_whitehat' ||
+              n.category === 'mixer')
         )
-        .sort((a, b) => b.volumeUSD - a.volumeUSD)[0] || pickedHops[pickedHops.length - 1];
+        .sort((a, b) => b.volumeUSD - a.volumeUSD)[0] || null;
 
-    const hasFlashLoop = data.edges.some((e) => e.edgeType === 'flash_loop');
+    // Compute REAL directed USD flows from data.edges
+    const inboundEdgesToCore = data.edges.filter(
+      (e) =>
+        (attacker && e.target === attacker.id) ||
+        (splitNode && e.target === splitNode.id)
+    );
+    const outboundEdgesFromCore = data.edges.filter(
+      (e) =>
+        (attacker && e.source === attacker.id) ||
+        (splitNode && e.source === splitNode.id)
+    );
 
-    return { attacker, victim, splitNode, pickedHops, sinkNode, hasFlashLoop };
+    const originToSplitUSD =
+      outboundEdgesFromCore.reduce((s, e) => s + e.amountUSD, 0) ||
+      inboundEdgesToCore.reduce((s, e) => s + e.amountUSD, 0) ||
+      (data.edges.length > 0 ? data.totalStolenUSD : 0);
+
+    // Per-hop inbound USD & per-hop downstream->sink USD
+    const hopFlows = pickedHops.map((hop) => {
+      const directIn = data.edges
+        .filter((e) => e.target === hop.id)
+        .reduce((s, e) => s + e.amountUSD, 0);
+      const inUSD = Math.max(directIn, hop.inboundUSD);
+
+      // Downstream flow ONLY exists if hop actually sends funds out (edges from hop.id or hop.outboundUSD > 0)!
+      const edgesOutOfHop = data.edges.filter(
+        (e) => e.source === hop.id && e.edgeType !== 'flash_loop'
+      );
+      const directToSink = sinkCandidate
+        ? edgesOutOfHop
+            .filter((e) => e.target === sinkCandidate.id)
+            .reduce((s, e) => s + e.amountUSD, 0)
+        : 0;
+      const anyOutOfHop = edgesOutOfHop.reduce((s, e) => s + e.amountUSD, 0);
+      const outToSinkUSD = sinkCandidate
+        ? directToSink > 0
+          ? directToSink
+          : anyOutOfHop > 0
+            ? anyOutOfHop
+            : hop.outboundUSD > 0 && sinkCandidate.inboundUSD > 0
+              ? Math.min(hop.outboundUSD, sinkCandidate.inboundUSD)
+              : 0
+        : 0;
+
+      return { hop, inUSD, outToSinkUSD };
+    });
+
+    // Check if a REAL flash-loan repayment or circular return edge exists in data.edges!
+    const nodeById = new Map(data.nodes.map((n) => [n.id, n]));
+    const loopEdges = data.edges.filter((e) => {
+      if (e.edgeType === 'flash_loop') return true;
+      const sNode = nodeById.get(e.source);
+      const tNode = nodeById.get(e.target);
+      return Boolean(sNode && tNode && sNode.hopDepth > tNode.hopDepth && tNode.hopDepth <= 1);
+    });
+    const loopFlowUSD = loopEdges.reduce((s, e) => s + e.amountUSD, 0);
+
+    const maxFlowUSD = Math.max(
+      originToSplitUSD,
+      ...hopFlows.map((h) => h.inUSD),
+      ...hopFlows.map((h) => h.outToSinkUSD),
+      loopFlowUSD,
+      1
+    );
+
+    return {
+      attacker,
+      victim,
+      splitNode,
+      hopFlows,
+      sinkNode: sinkCandidate,
+      originToSplitUSD,
+      loopFlowUSD,
+      hasFlashLoop: loopEdges.some((e) => e.edgeType === 'flash_loop'),
+      maxFlowUSD,
+    };
   }, [data]);
 
   // Measure container dynamically
@@ -152,7 +236,7 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
-        const w = Math.max(560, Math.floor(entry.contentRect.width));
+        const w = Math.max(540, Math.floor(entry.contentRect.width));
         const h = Math.max(560, Math.floor(entry.contentRect.height));
         setSize({ w, h });
       }
@@ -161,33 +245,41 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  // Compute exact card coordinates and orthogonal wire tracks
+  // Compute card coordinates & data-driven wire tracks
   const layout = useMemo(() => {
     const W = size.w;
     const cx = Math.round(W * 0.5);
+    const {
+      hopFlows,
+      sinkNode,
+      originToSplitUSD,
+      loopFlowUSD,
+      maxFlowUSD,
+    } = topologyModel;
 
     const topBox = {
-      w: Math.min(340, W * 0.52),
+      w: Math.min(340, W * 0.54),
       h: 82,
-      x: cx - Math.min(340, W * 0.52) / 2,
+      x: cx - Math.min(340, W * 0.54) / 2,
       y: 22,
     };
 
     const splitBox = {
-      w: Math.min(380, W * 0.58),
+      w: Math.min(384, W * 0.6),
       h: 138,
-      x: cx - Math.min(380, W * 0.58) / 2,
-      y: 146,
+      x: cx - Math.min(384, W * 0.6) / 2,
+      y: 148,
     };
 
+    const hopCount = Math.max(1, hopFlows.length);
     const hopGap = Math.max(14, Math.min(26, W * 0.025));
-    const hopW = Math.min(188, Math.floor((W - 96 - hopGap * 2) / 3));
+    const hopW = Math.min(192, Math.floor((W - 96 - hopGap * (hopCount - 1)) / hopCount));
     const hopH = 98;
-    const totalHopSpan = hopW * 3 + hopGap * 2;
+    const totalHopSpan = hopW * hopCount + hopGap * (hopCount - 1);
     const hopStartX = cx - totalHopSpan / 2;
-    const hopY = 348;
+    const hopY = 352;
 
-    const hopBoxes = [0, 1, 2].map((i) => ({
+    const hopBoxes = hopFlows.map((_, i) => ({
       w: hopW,
       h: hopH,
       x: hopStartX + i * (hopW + hopGap),
@@ -195,9 +287,9 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
     }));
 
     const sinkBox = {
-      w: Math.min(320, W * 0.5),
+      w: Math.min(324, W * 0.52),
       h: 72,
-      x: cx - Math.min(320, W * 0.5) / 2,
+      x: cx - Math.min(324, W * 0.52) / 2,
       y: 504,
     };
 
@@ -205,145 +297,117 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
     const busTopY = splitBottomY + 32;
     const hopBottomY = hopY + hopH;
     const busBottomY = hopBottomY + 28;
-    const rightLoopX = Math.min(W - 22, Math.max(hopBoxes[2].x + hopW + 22, splitBox.x + splitBox.w + 34));
 
-    const tracks: WireTrack[] = [
-      // Forensic advisor inspection link (left edge -> Origin)
-      {
-        id: 'forensic-top',
-        points: [
-          { x: 6, y: topBox.y + topBox.h * 0.5 },
-          { x: topBox.x, y: topBox.y + topBox.h * 0.5 },
-        ],
-        color: '#a78bfa',
-        speed: 0.24,
-        particleCount: 2,
+    const tracks: WireTrack[] = [];
+
+    // 1. Origin -> Split Layer (scaled by actual total drained/routed flow!)
+    const originPhys = scaleFlowPhysics(originToSplitUSD, maxFlowUSD);
+    tracks.push({
+      id: 'origin-to-split',
+      points: [
+        { x: cx, y: topBox.y + topBox.h },
+        { x: cx, y: splitBox.y },
+      ],
+      color: '#fb923c',
+      flowUSD: originToSplitUSD,
+      ...originPhys,
+      label: originToSplitUSD > 0 ? formatUSD(originToSplitUSD) : undefined,
+      labelPoint: { x: cx + 38, y: (topBox.y + topBox.h + splitBox.y) / 2 + 3 },
+      dashed: false,
+    });
+
+    // 2. Split Layer -> Each Real Hop Cluster (each scaled independently by its real inbound USD!)
+    hopFlows.forEach((hf, idx) => {
+      const box = hopBoxes[idx];
+      const hx = box.x + box.w / 2;
+      const catColor = CATEGORY_META[hf.hop.category].color;
+      const phys = scaleFlowPhysics(hf.inUSD, maxFlowUSD);
+
+      const pts: Point[] =
+        Math.abs(hx - cx) < 6
+          ? [
+              { x: cx, y: splitBottomY },
+              { x: hx, y: hopY },
+            ]
+          : [
+              { x: cx, y: splitBottomY },
+              { x: cx, y: busTopY },
+              { x: hx, y: busTopY },
+              { x: hx, y: hopY },
+            ];
+
+      tracks.push({
+        id: `split-to-hop-${idx}`,
+        points: pts,
+        color: catColor,
+        flowUSD: hf.inUSD,
+        ...phys,
+        label: hf.inUSD > 0 ? formatUSD(hf.inUSD) : undefined,
+        labelPoint: { x: hx, y: hopY - 11 },
         dashed: true,
-      },
-      // Origin -> Split Layer
-      {
-        id: 'origin-to-split',
+      });
+
+      // 3. Hop -> Sink (ONLY rendered/animated if this hop actually sends funds downstream!)
+      if (sinkNode && hf.outToSinkUSD > 0) {
+        const outPhys = scaleFlowPhysics(hf.outToSinkUSD, maxFlowUSD);
+        const outPts: Point[] =
+          Math.abs(hx - cx) < 6
+            ? [
+                { x: hx, y: hopBottomY },
+                { x: cx, y: sinkBox.y },
+              ]
+            : [
+                { x: hx, y: hopBottomY },
+                { x: hx, y: busBottomY },
+                { x: cx, y: busBottomY },
+                { x: cx, y: sinkBox.y },
+              ];
+
+        tracks.push({
+          id: `hop-to-sink-${idx}`,
+          points: outPts,
+          color: CATEGORY_META[sinkNode.category].color,
+          flowUSD: hf.outToSinkUSD,
+          ...outPhys,
+          label: formatUSD(hf.outToSinkUSD),
+          labelPoint: { x: hx, y: hopBottomY + 15 },
+          dashed: true,
+        });
+      }
+    });
+
+    // 4. Right-Side Return / Flash-Loan Loop (STRICTLY ONLY when real loop edges exist in data.edges!)
+    if (loopFlowUSD > 0) {
+      const loopPhys = scaleFlowPhysics(loopFlowUSD, maxFlowUSD);
+      const rightEdgeBase =
+        hopBoxes.length > 0
+          ? hopBoxes[hopBoxes.length - 1].x + hopBoxes[hopBoxes.length - 1].w
+          : splitBox.x + splitBox.w;
+      const rightLoopX = Math.min(W - 22, Math.max(rightEdgeBase + 26, splitBox.x + splitBox.w + 32));
+      const loopOriginY = sinkNode ? sinkBox.y + sinkBox.h / 2 : splitBox.y + splitBox.h / 2;
+      const loopOriginX = sinkNode ? sinkBox.x + sinkBox.w : splitBox.x + splitBox.w;
+
+      tracks.push({
+        id: 'real-return-loop',
         points: [
-          { x: cx, y: topBox.y + topBox.h },
-          { x: cx, y: splitBox.y },
-        ],
-        color: '#fb923c',
-        speed: 0.55,
-        particleCount: 3,
-        dashed: false,
-      },
-      // Split Layer -> Hop 0 (left)
-      {
-        id: 'split-to-hop0',
-        points: [
-          { x: cx, y: splitBottomY },
-          { x: cx, y: busTopY },
-          { x: hopBoxes[0].x + hopW / 2, y: busTopY },
-          { x: hopBoxes[0].x + hopW / 2, y: hopY },
-        ],
-        color: '#2dd4bf',
-        speed: 0.38,
-        particleCount: 3,
-        dashed: true,
-      },
-      // Split Layer -> Hop 1 (center)
-      {
-        id: 'split-to-hop1',
-        points: [
-          { x: cx, y: splitBottomY },
-          { x: cx, y: hopY },
-        ],
-        color: '#38bdf8',
-        speed: 0.48,
-        particleCount: 3,
-        dashed: true,
-      },
-      // Split Layer -> Hop 2 (right)
-      {
-        id: 'split-to-hop2',
-        points: [
-          { x: cx, y: splitBottomY },
-          { x: cx, y: busTopY },
-          { x: hopBoxes[2].x + hopW / 2, y: busTopY },
-          { x: hopBoxes[2].x + hopW / 2, y: hopY },
-        ],
-        color: '#34d399',
-        speed: 0.41,
-        particleCount: 3,
-        dashed: true,
-      },
-      // Hop 0 -> Sink
-      {
-        id: 'hop0-to-sink',
-        points: [
-          { x: hopBoxes[0].x + hopW / 2, y: hopBottomY },
-          { x: hopBoxes[0].x + hopW / 2, y: busBottomY },
-          { x: cx, y: busBottomY },
-          { x: cx, y: sinkBox.y },
-        ],
-        color: '#38bdf8',
-        speed: 0.34,
-        particleCount: 2,
-        dashed: true,
-      },
-      // Hop 1 -> Sink
-      {
-        id: 'hop1-to-sink',
-        points: [
-          { x: cx, y: hopBottomY },
-          { x: cx, y: sinkBox.y },
-        ],
-        color: '#818cf8',
-        speed: 0.42,
-        particleCount: 2,
-        dashed: true,
-      },
-      // Hop 2 -> Sink
-      {
-        id: 'hop2-to-sink',
-        points: [
-          { x: hopBoxes[2].x + hopW / 2, y: hopBottomY },
-          { x: hopBoxes[2].x + hopW / 2, y: busBottomY },
-          { x: cx, y: busBottomY },
-          { x: cx, y: sinkBox.y },
-        ],
-        color: '#34d399',
-        speed: 0.36,
-        particleCount: 2,
-        dashed: true,
-      },
-      // Right-side feedback / flashloan / peel cycle loop (just like the right feedback loop in the video!)
-      {
-        id: 'right-feedback-loop',
-        points: [
-          { x: sinkBox.x + sinkBox.w, y: sinkBox.y + sinkBox.h / 2 },
-          { x: rightLoopX, y: sinkBox.y + sinkBox.h / 2 },
+          { x: loopOriginX, y: loopOriginY },
+          { x: rightLoopX, y: loopOriginY },
           { x: rightLoopX, y: topBox.y + topBox.h / 2 },
           { x: topBox.x + topBox.w, y: topBox.y + topBox.h / 2 },
         ],
-        color: topologyNodes.hasFlashLoop ? '#f59e0b' : '#fb923c',
-        speed: 0.25,
-        particleCount: 4,
+        color: '#f59e0b',
+        flowUSD: loopFlowUSD,
+        ...loopPhys,
+        label: `↺ ${formatUSD(loopFlowUSD)}`,
+        labelPoint: { x: rightLoopX - 34, y: (loopOriginY + topBox.y) / 2 },
         dashed: true,
-      },
-      // Forensic advisor inspection link (left edge -> Sink)
-      {
-        id: 'forensic-bottom',
-        points: [
-          { x: 6, y: sinkBox.y + sinkBox.h * 0.5 },
-          { x: sinkBox.x, y: sinkBox.y + sinkBox.h * 0.5 },
-        ],
-        color: '#a78bfa',
-        speed: 0.22,
-        particleCount: 2,
-        dashed: true,
-      },
-    ];
+      });
+    }
 
     return { topBox, splitBox, hopBoxes, sinkBox, busTopY, tracks };
-  }, [size, topologyNodes.hasFlashLoop]);
+  }, [size, topologyModel]);
 
-  // 60fps Canvas Wire & Particle Animation Loop
+  // 60fps Data-Driven Canvas Animation Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -362,7 +426,7 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, size.w, size.h);
 
-      // Subtle tactical coordinate grid dots
+      // Subtle coordinate grid dots
       ctx.fillStyle = 'rgba(148, 163, 184, 0.07)';
       for (let gx = 24; gx < size.w; gx += 32) {
         for (let gy = 24; gy < size.h; gy += 32) {
@@ -371,9 +435,8 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
       }
 
       const elapsed = (now - startTs) / 1000;
-      const speedMult = isSimulating ? 1.85 : 1.0;
+      const simMultiplier = isSimulating ? 1.35 : 0.0; // Pausing stream freezes motion cleanly!
 
-      // Draw tracks & marching glowing particles
       for (const track of layout.tracks) {
         const pts = track.points;
         if (pts.length < 2) continue;
@@ -384,55 +447,88 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
         for (let i = 1; i < pts.length; i++) {
           ctx.lineTo(pts[i].x, pts[i].y);
         }
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
-        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = track.isActive ? `${track.color}55` : 'rgba(148, 163, 184, 0.16)';
+        ctx.lineWidth = track.lineWidth;
         if (track.dashed) {
-          ctx.setLineDash([4, 5]);
-          ctx.lineDashOffset = -elapsed * 18 * speedMult;
+          ctx.setLineDash([5, 5]);
+          if (track.isActive && simMultiplier > 0) {
+            ctx.lineDashOffset = -elapsed * (16 + track.speed * 36) * simMultiplier;
+          }
         }
         ctx.stroke();
         ctx.restore();
 
-        // Draw small arrowhead at end of track
-        const last = pts[pts.length - 1];
-        const prev = pts[pts.length - 2];
-        const angle = Math.atan2(last.y - prev.y, last.x - prev.x);
-        ctx.save();
-        ctx.translate(last.x, last.y);
-        ctx.rotate(angle);
-        ctx.fillStyle = track.color;
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.lineTo(-6, -3.5);
-        ctx.lineTo(-6, 3.5);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-
-        // Marching particles
-        for (let p = 0; p < track.particleCount; p++) {
-          const offset = p / track.particleCount;
-          const prog = (elapsed * track.speed * speedMult + offset) % 1;
-          const pos = pointAtProgress(pts, prog);
-
-          // Outer glow
-          const grad = ctx.createRadialGradient(pos.x, pos.y, 0.5, pos.x, pos.y, 8);
-          grad.addColorStop(0, track.color);
-          grad.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = grad;
+        // Directional arrowhead
+        if (track.isActive) {
+          const last = pts[pts.length - 1];
+          const prev = pts[pts.length - 2];
+          const angle = Math.atan2(last.y - prev.y, last.x - prev.x);
+          const arrowSize = Math.max(5.5, track.lineWidth * 2.1);
+          ctx.save();
+          ctx.translate(last.x, last.y);
+          ctx.rotate(angle);
+          ctx.fillStyle = track.color;
           ctx.beginPath();
-          ctx.arc(pos.x, pos.y, 8, 0, Math.PI * 2);
+          ctx.moveTo(0, 0);
+          ctx.lineTo(-arrowSize, -arrowSize * 0.58);
+          ctx.lineTo(-arrowSize, arrowSize * 0.58);
+          ctx.closePath();
           ctx.fill();
+          ctx.restore();
+        }
 
-          // Crisp core dot
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, 2.2, 0, Math.PI * 2);
-          ctx.fill();
+        // Volume-scaled glowing dots marching along real flow direction
+        if (track.isActive && track.particleCount > 0) {
+          for (let p = 0; p < track.particleCount; p++) {
+            const offset = p / track.particleCount;
+            const prog =
+              simMultiplier > 0
+                ? (elapsed * track.speed * simMultiplier + offset) % 1
+                : offset;
+            const pos = pointAtProgress(pts, prog);
 
-          ctx.strokeStyle = track.color;
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
+            const grad = ctx.createRadialGradient(
+              pos.x,
+              pos.y,
+              track.dotRadius * 0.25,
+              pos.x,
+              pos.y,
+              track.glowRadius
+            );
+            grad.addColorStop(0, track.color);
+            grad.addColorStop(0.45, `${track.color}66`);
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(pos.x, pos.y, track.glowRadius, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Proportional solid core dot
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(pos.x, pos.y, track.dotRadius, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = track.color;
+            ctx.lineWidth = Math.max(1.2, track.dotRadius * 0.42);
+            ctx.stroke();
+          }
+        }
+
+        // Crisp inline USD flow badge on active tracks
+        if (track.label && track.labelPoint) {
+          ctx.save();
+          ctx.font = '600 9.5px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(track.label).width + 8;
+          ctx.fillStyle = 'rgba(11, 14, 21, 0.88)';
+          ctx.fillRect(track.labelPoint.x - tw / 2, track.labelPoint.y - 8, tw, 13);
+          ctx.strokeStyle = `${track.color}55`;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(track.labelPoint.x - tw / 2, track.labelPoint.y - 8, tw, 13);
+          ctx.fillStyle = track.color;
+          ctx.textAlign = 'center';
+          ctx.fillText(track.label, track.labelPoint.x, track.labelPoint.y + 1.5);
+          ctx.restore();
         }
       }
 
@@ -443,19 +539,16 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [size, layout, isSimulating]);
 
-  // Subtle dynamic jitter on live split counter & ratios during live simulation
-  const animatedHops = data.hopsCount + (isSimulating ? pulseTick * 3 : 0);
-
   return (
     <div ref={containerRef} className="topology-stage" style={{ minHeight: 596 }}>
       <canvas ref={canvasRef} className="topology-canvas" aria-hidden="true" />
 
-      {/* 1. TOP ORIGIN / ATTACKER EXECUTION CARD (Orange border like Sonnet 5.5 in video) */}
-      {topologyNodes.attacker && (
+      {/* 1. TOP ORIGIN / ATTACKER EXECUTION CARD */}
+      {topologyModel.attacker && (
         <button
           type="button"
-          onClick={() => onSelectNode(topologyNodes.attacker!)}
-          className={`topo-card topo-card-origin ${selectedNodeId === topologyNodes.attacker.id ? 'is-selected' : ''}`}
+          onClick={() => onSelectNode(topologyModel.attacker!)}
+          className={`topo-card topo-card-origin ${selectedNodeId === topologyModel.attacker.id ? 'is-selected' : ''}`}
           style={{
             left: layout.topBox.x,
             top: layout.topBox.y,
@@ -464,23 +557,23 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
           }}
         >
           <div className="topo-origin-title">
-            <span className="text-orange">{topologyNodes.attacker.label}</span>
+            <span className="text-orange">{topologyModel.attacker.label}</span>
             <span className="topo-badge-orange">{formatUSD(data.totalStolenUSD)}</span>
           </div>
           <div className="topo-subline">
-            {topologyNodes.victim ? `${topologyNodes.victim.label} → ` : ''}
-            <code>{shortenAddr(topologyNodes.attacker.address, 5)}</code>
+            {topologyModel.victim ? `${topologyModel.victim.label} → ` : ''}
+            <code>{shortenAddr(topologyModel.attacker.address, 5)}</code>
           </div>
           <div className="topo-origin-meta">
             <span>
-              risk <strong className="bars-orange">▮▮▮▮</strong> high
+              risk <strong className="bars-orange">▮▮▮▮</strong> {topologyModel.attacker.riskScore}/100
             </span>
             <span className="muted-code">--chain {data.chain}</span>
           </div>
         </button>
       )}
 
-      {/* 2. MIDDLE SPLIT / LAUNDERING LAYER CARD (Exact homage to JEV · fork layer with live bars!) */}
+      {/* 2. MIDDLE SPLIT / LAUNDERING LAYER CARD */}
       <div
         className="topo-card topo-card-split"
         style={{
@@ -489,32 +582,30 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
           width: layout.splitBox.w,
           height: layout.splitBox.h,
         }}
-        onClick={() => topologyNodes.splitNode && onSelectNode(topologyNodes.splitNode)}
+        onClick={() => topologyModel.splitNode && onSelectNode(topologyModel.splitNode)}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
-          if ((e.key === 'Enter' || e.key === ' ') && topologyNodes.splitNode) {
+          if ((e.key === 'Enter' || e.key === ' ') && topologyModel.splitNode) {
             e.preventDefault();
-            onSelectNode(topologyNodes.splitNode);
+            onSelectNode(topologyModel.splitNode);
           }
         }}
       >
         <div className="split-header">
           <span className="split-title">SPLIT · laundering layer</span>
           <span className="split-counter">
-            hops <strong>{animatedHops.toLocaleString()}</strong>
+            edges <strong>{data.edges.length.toLocaleString()}</strong> · hops{' '}
+            <strong>{data.hopsCount.toLocaleString()}</strong>
           </span>
         </div>
 
         <div className="split-rows">
-          {data.splitChannels.slice(0, 3).map((ch, idx) => {
-            const dynamicRatio = isSimulating
-              ? Math.max(0.05, Math.min(0.95, ch.ratio + Math.sin((pulseTick + idx) * 0.9) * 0.04))
-              : ch.ratio;
-            const pctWidth = Math.max(12, Math.round(dynamicRatio * 100));
+          {data.splitChannels.slice(0, 3).map((ch) => {
+            const pctWidth = Math.max(8, Math.round(ch.ratio * 100));
             return (
               <div key={ch.id} className="split-row">
-                <span className="split-row-label" title={ch.label}>
+                <span className="split-row-label" title={`${ch.label} (${formatUSD(ch.amountUSD)})`}>
                   {ch.label}
                 </span>
                 <div className="split-bar-track">
@@ -532,11 +623,11 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
                     }}
                   />
                 </div>
-                <span className="split-ratio-num">{dynamicRatio.toFixed(2)}</span>
+                <span className="split-ratio-num">{(ch.ratio * 100).toFixed(0)}%</span>
                 <span
                   className={`split-status-tag ${ch.status === 'laundered' ? 'tag-emerald' : ch.status === 'flagged' ? 'tag-rose' : 'tag-orange'}`}
                 >
-                  {ch.status}
+                  {formatUSD(ch.amountUSD)}
                 </span>
               </div>
             );
@@ -545,27 +636,32 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
 
         <div className="split-footer">
           <span>laundered {data.launderedPct.toFixed(1)}%</span>
-          <span className="text-orange">route → Peel + Bridge + Mixer</span>
+          <span className="text-orange" data-pulse={pulseTick % 2}>
+            실제 온체인 전송 비율 연동됨
+          </span>
         </div>
       </div>
 
-      {/* Bus inline label (matching "delegate to subagents · haiku 5.5" in the video!) */}
-      <div
-        className="topo-bus-caption"
-        style={{
-          top: layout.busTopY - 21,
-          left: '50%',
-          transform: 'translateX(-50%)',
-        }}
-      >
-        <span>disperse to hop clusters · </span>
-        <strong className="text-cyan">{data.nodes.length} active endpoints</strong>
-      </div>
+      {/* Bus inline label */}
+      {topologyModel.hopFlows.length > 0 && (
+        <div
+          className="topo-bus-caption"
+          style={{
+            top: layout.busTopY - 21,
+            left: '50%',
+            transform: 'translateX(-50%)',
+          }}
+        >
+          <span>real outbound flow · </span>
+          <strong className="text-cyan">{data.nodes.length} related addresses</strong>
+        </div>
+      )}
 
-      {/* 3. PARALLEL HOP CLUSTER CARDS (Cyan bordered like search / grep / audit in the video!) */}
-      {topologyNodes.pickedHops.slice(0, 3).map((hopNode, idx) => {
+      {/* 3. PARALLEL REAL HOP CLUSTER CARDS */}
+      {topologyModel.hopFlows.map(({ hop: hopNode, inUSD, outToSinkUSD }, idx) => {
         const box = layout.hopBoxes[idx];
         const catMeta = CATEGORY_META[hopNode.category];
+        const isTerminal = outToSinkUSD <= 0;
         const statusDotClass =
           hopNode.status === 'laundered'
             ? 'dot-emerald'
@@ -593,30 +689,30 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
               {catMeta.labelEn}
             </div>
             <div className="hop-card-vol">
-              {hopNode.volumeUSD > 0 ? formatUSD(hopNode.volumeUSD) : shortenAddr(hopNode.address, 4)}
+              {inUSD > 0 ? formatUSD(inUSD) : formatUSD(hopNode.volumeUSD)}
             </div>
             <div className="hop-card-status">
               <span className={`status-dot ${statusDotClass}`} />
               <span>
-                {hopNode.status === 'laundered'
-                  ? 'mixed / exited'
-                  : hopNode.status === 'flagged'
-                    ? 'AML flagged'
-                    : hopNode.status === 'frozen'
-                      ? 'frozen'
-                      : 'streaming'}
+                {hopNode.status === 'frozen'
+                  ? 'frozen / held'
+                  : isTerminal
+                    ? 'terminal hold'
+                    : hopNode.status === 'laundered'
+                      ? 'mixed -> exit'
+                      : 'forwarding'}
               </span>
             </div>
           </button>
         );
       })}
 
-      {/* 4. BOTTOM EXIT / CEX / RECOVERY ENDPOINT CARD */}
-      {topologyNodes.sinkNode && (
+      {/* 4. BOTTOM EXIT / TERMINAL SINK CARD (Rendered when a downstream sink exists!) */}
+      {topologyModel.sinkNode && (
         <button
           type="button"
-          onClick={() => onSelectNode(topologyNodes.sinkNode!)}
-          className={`topo-card topo-card-sink ${selectedNodeId === topologyNodes.sinkNode.id ? 'is-selected' : ''}`}
+          onClick={() => onSelectNode(topologyModel.sinkNode!)}
+          className={`topo-card topo-card-sink ${selectedNodeId === topologyModel.sinkNode.id ? 'is-selected' : ''}`}
           style={{
             left: layout.sinkBox.x,
             top: layout.sinkBox.y,
@@ -625,20 +721,27 @@ export const FlowTopologyCanvas: React.FC<FlowTopologyCanvasProps> = ({
           }}
         >
           <div className="sink-title">
-            <span className="text-orange">{topologyNodes.sinkNode.label}</span>
-            <span className="sink-vol">{formatUSD(topologyNodes.sinkNode.volumeUSD)}</span>
+            <span className="text-orange">{topologyModel.sinkNode.label}</span>
+            <span className="sink-vol">{formatUSD(topologyModel.sinkNode.volumeUSD)}</span>
           </div>
           <div className="sink-sub">
             {data.frozenOrRecoveredUSD > 0
               ? `recovered / frozen: ${formatUSD(data.frozenOrRecoveredUSD)} · click to inspect`
-              : `${topologyNodes.sinkNode.sublabel} · click to trace deeper`}
+              : `${topologyModel.sinkNode.sublabel} · click to trace deeper`}
           </div>
         </button>
       )}
 
-      {/* Right loop vertical tag */}
-      <div className="topo-loop-badge" title="Flash Loan / Circular Wash Loop">
-        {topologyNodes.hasFlashLoop ? '↺ atomic flashLoan loop' : '↺ peel cycle feedback'}
+      {/* Flow Physics Scale Legend */}
+      <div className="topo-scale-legend" aria-hidden="true">
+        <span>FLOW PHYSICS:</span>
+        <span className="scale-low">· 소액/저속</span>
+        <span className="scale-high">━━●━━ 고액/고속</span>
+        {topologyModel.loopFlowUSD > 0 && (
+          <span className="text-orange">
+            ({topologyModel.hasFlashLoop ? '↺ FlashLoan 상환 감지됨' : '↺ 순환 흐름 감지됨'})
+          </span>
+        )}
       </div>
     </div>
   );

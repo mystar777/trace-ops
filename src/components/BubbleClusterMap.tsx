@@ -308,7 +308,7 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
         ctx.restore();
       }
 
-      // 2B. Draw Curved Flow Edges + Animated Value Particles
+      // 2B. Draw Curved Flow Edges + Volume-Proportional Animated Value Particles
       const maxEdgeUSD = Math.max(...filteredGraph.edges.map((e) => e.amountUSD), 1);
       for (const edge of filteredGraph.edges) {
         const a = simNodesRef.current.get(edge.source);
@@ -322,38 +322,70 @@ export const BubbleClusterMap: React.FC<BubbleClusterMapProps> = ({
 
         const dstMeta = CATEGORY_META[b.node.category];
         const lineColor = edge.edgeType === 'flash_loop' ? '#f59e0b' : dstMeta.color;
-        const width = 1.1 + Math.pow(edge.amountUSD / maxEdgeUSD, 0.35) * 2.8;
+        const ratio = Math.max(0.015, Math.min(1, edge.amountUSD / maxEdgeUSD));
+        const weight = Math.pow(ratio, 0.42);
+        const width = 0.9 + weight * 3.1;
 
         ctx.save();
         ctx.beginPath();
         ctx.moveTo(a.x, a.y);
         ctx.quadraticCurveTo(mx, my, b.x, b.y);
-        ctx.strokeStyle = `${lineColor}52`;
+        ctx.strokeStyle = `${lineColor}58`;
         ctx.lineWidth = width;
         ctx.stroke();
+
+        // Directional arrowhead right at target bubble rim
+        const tanX = b.x - mx;
+        const tanY = b.y - my;
+        const tanLen = Math.hypot(tanX, tanY) || 1;
+        const rimX = b.x - (tanX / tanLen) * (b.r + 3);
+        const rimY = b.y - (tanY / tanLen) * (b.r + 3);
+        const angle = Math.atan2(tanY, tanX);
+        const arrowSz = 4.5 + weight * 3.5;
+        ctx.translate(rimX, rimY);
+        ctx.rotate(angle);
+        ctx.fillStyle = lineColor;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-arrowSz, -arrowSz * 0.55);
+        ctx.lineTo(-arrowSz, arrowSz * 0.55);
+        ctx.closePath();
+        ctx.fill();
         ctx.restore();
 
-        // Flowing particles along quadratic Bezier
-        const pCount = edge.amountUSD > maxEdgeUSD * 0.25 ? 3 : 2;
-        const speed = (isSimulating ? 0.58 : 0.32) + (edge.amountUSD / maxEdgeUSD) * 0.18;
-        for (let p = 0; p < pCount; p++) {
-          const t = (elapsed * speed + p / pCount) % 1;
-          const omt = 1 - t;
-          const px = omt * omt * a.x + 2 * omt * t * mx + t * t * b.x;
-          const py = omt * omt * a.y + 2 * omt * t * my + t * t * b.y;
+        // Volume-scaled particles: bigger & faster for larger USD movements!
+        if (edge.amountUSD > 0) {
+          const pCount = Math.max(1, Math.round(1 + weight * 4));
+          const baseSpeed = 0.13 + weight * 0.65;
+          const dotRadius = 1.4 + weight * 4.4;
+          const glowRadius = 4.2 + weight * 12.0;
 
-          const glow = ctx.createRadialGradient(px, py, 0.5, px, py, 7);
-          glow.addColorStop(0, lineColor);
-          glow.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = glow;
-          ctx.beginPath();
-          ctx.arc(px, py, 7, 0, Math.PI * 2);
-          ctx.fill();
+          for (let p = 0; p < pCount; p++) {
+            const t = isSimulating
+              ? (elapsed * baseSpeed * 1.25 + p / pCount) % 1
+              : (p + 0.5) / pCount;
+            const omt = 1 - t;
+            const px = omt * omt * a.x + 2 * omt * t * mx + t * t * b.x;
+            const py = omt * omt * a.y + 2 * omt * t * my + t * t * b.y;
 
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.arc(px, py, 2.1, 0, Math.PI * 2);
-          ctx.fill();
+            const glow = ctx.createRadialGradient(px, py, dotRadius * 0.25, px, py, glowRadius);
+            glow.addColorStop(0, lineColor);
+            glow.addColorStop(0.5, `${lineColor}66`);
+            glow.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = glow;
+            ctx.beginPath();
+            ctx.arc(px, py, glowRadius, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(px, py, dotRadius, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.strokeStyle = lineColor;
+            ctx.lineWidth = Math.max(1, dotRadius * 0.38);
+            ctx.stroke();
+          }
         }
       }
 

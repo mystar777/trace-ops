@@ -12,6 +12,11 @@ if (!Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
     .catch(() => {});
 }
 
+// Conditionally load popover polyfill only when native support is missing
+if (!Object.hasOwn(HTMLElement.prototype, 'popover')) {
+  import('@oddbird/popover-polyfill').catch(() => {});
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@microsoft/focusgroup-polyfill": "^1.6.0",
+    "@oddbird/popover-polyfill": "^0.7.3",
     "invokers-polyfill": "^1.0.4",
     "lucide-react": "^1.74.0",
     "react": "^19.3.1",
